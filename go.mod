@@ -7,4 +7,4 @@ require (
 	m31labs.dev/greenware/gltf v0.4.0
 )
 
-require github.com/odvcencio/gotreesitter v0.57.0
+require github.com/odvcencio/gotreesitter v0.59.0
