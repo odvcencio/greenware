@@ -26,14 +26,22 @@ func ApplyEditSpecs(src []byte, edits []EditSpec) ([]byte, []EditOp, error) {
 // EnsureImport idempotently adds `import "<path>" as <alias>` after the edition
 // header (or after existing imports) if an equivalent import is not already present.
 func EnsureImport(src []byte, importPath, alias string) ([]byte, bool, error) {
+	out, _, added, err := EnsureImportWithAlias(src, importPath, alias)
+	return out, added, err
+}
+
+// EnsureImportWithAlias ensures importPath is imported in src and returns the
+// ACTUAL effective qualifier alias (e.g., if the file already has
+// `import "std/hardware" as fasteners`, returns alias="fasteners", added=false).
+func EnsureImportWithAlias(src []byte, importPath, preferredAlias string) ([]byte, string, bool, error) {
 	importPath = strings.TrimSpace(importPath)
-	alias = strings.TrimSpace(alias)
-	if importPath == "" || alias == "" {
-		return nil, false, fmt.Errorf("import path and alias are required")
+	preferredAlias = strings.TrimSpace(preferredAlias)
+	if importPath == "" || preferredAlias == "" {
+		return nil, "", false, fmt.Errorf("import path and alias are required")
 	}
 	tree := lang.Parse(src)
 	if tree.HasErrors() {
-		return nil, false, fmt.Errorf("source has syntax errors before EnsureImport")
+		return nil, "", false, fmt.Errorf("source has syntax errors before EnsureImport")
 	}
 	root := tree.Root()
 	insertAt := 0
@@ -44,17 +52,30 @@ func EnsureImport(src []byte, importPath, alias string) ([]byte, bool, error) {
 			insertAt = ch.Span().End
 			foundEdition = true
 		case "import_decl":
-			txt := ch.Text()
-			if strings.Contains(txt, `"`+importPath+`"`) {
-				return append([]byte(nil), src...), false, nil
+			pNode := ch.Field("path")
+			if pNode != nil {
+				rawPath := strings.Trim(pNode.Text(), `"`)
+				if rawPath == importPath {
+					resolvedAlias := ""
+					if aNode := ch.Field("alias"); aNode != nil {
+						resolvedAlias = strings.TrimSpace(aNode.Text())
+					} else {
+						q := rawPath
+						if i := strings.LastIndex(q, "/"); i >= 0 {
+							q = q[i+1:]
+						}
+						q, _, _ = strings.Cut(q, "@")
+						resolvedAlias = strings.TrimSuffix(q, ".gw")
+					}
+					return append([]byte(nil), src...), resolvedAlias, false, nil
+				}
 			}
 			insertAt = ch.Span().End
 		}
 	}
 	if !foundEdition {
-		return nil, false, fmt.Errorf("missing edition header in source")
+		return nil, "", false, fmt.Errorf("missing edition header in source")
 	}
-	// Advance past trailing newline on that line.
 	for insertAt < len(src) && (src[insertAt] == ' ' || src[insertAt] == '\t') {
 		insertAt++
 	}
@@ -63,12 +84,12 @@ func EnsureImport(src []byte, importPath, alias string) ([]byte, bool, error) {
 		insertAt++
 		prefix = ""
 	}
-	line := fmt.Sprintf("%simport %q as %s\n", prefix, importPath, alias)
+	line := fmt.Sprintf("%simport %q as %s\n", prefix, importPath, preferredAlias)
 	out := make([]byte, 0, len(src)+len(line))
 	out = append(out, src[:insertAt]...)
 	out = append(out, line...)
 	out = append(out, src[insertAt:]...)
-	return out, true, nil
+	return out, preferredAlias, true, nil
 }
 
 // InsertTopLevel inserts a top-level declaration (e.g. a `material` or `param`

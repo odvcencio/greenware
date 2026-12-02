@@ -8,10 +8,20 @@ import (
 
 // The negative control: a closure with forbidden imports must be caught.
 func TestViolationsCatchesForbidden(t *testing.T) {
-	deps := []string{"fmt", "github.com/odvcencio/gosx/scene", "C", "m31labs.dev/greenware/det", "github.com/odvcencio/gotreesitter/grammars/go"}
+	deps := []string{
+		"fmt",
+		"github.com/odvcencio/gosx/scene",
+		"m31labs.dev/gosx/ui",
+		"m31labs.dev/kiln/core/scene",
+		"m31labs.dev/corkscrewdb",
+		"m31labs.dev/greenware/recall",
+		"C",
+		"m31labs.dev/greenware/det",
+		"github.com/odvcencio/gotreesitter/grammars/go",
+	}
 	got := Violations(deps)
-	if len(got) != 3 {
-		t.Fatalf("want 3 violations, got %v", got)
+	if len(got) != 7 {
+		t.Fatalf("want 7 violations, got %v", got)
 	}
 	if v := Violations([]string{"fmt", "github.com/odvcencio/gotreesitter", "m31labs.dev/greenware/gltf"}); len(v) != 0 {
 		t.Fatalf("clean closure flagged: %v", v)

@@ -7,9 +7,13 @@ import "strings"
 // ForbiddenPrefixes are import-path prefixes the core closure must not contain.
 var ForbiddenPrefixes = []string{
 	"github.com/odvcencio/gosx",
+	"m31labs.dev/gosx",
 	"github.com/odvcencio/kiln",
 	"m31labs.dev/kiln",
+	"github.com/odvcencio/corkscrewdb",
+	"m31labs.dev/corkscrewdb",
 	"m31labs.dev/greenware/gosx",
+	"m31labs.dev/greenware/recall",
 	// The all-language grammar registry is generator-only.
 	"github.com/odvcencio/gotreesitter/grammars",
 }

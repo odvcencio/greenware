@@ -29,6 +29,8 @@ const (
 	ModeNormal     Mode = "normal"
 	ModeDepth      Mode = "depth"
 	ModeWireframe  Mode = "wireframe"
+	ModeCrease     Mode = "crease"
+	ModeObjectID   Mode = "object_id"
 	ModeSilhouette Mode = "silhouette"
 )
 
@@ -64,7 +66,10 @@ type Options struct {
 	Clip        string
 	Time        float64
 	ShowSockets bool
-	Camera      *Camera
+	// SSAA enables deterministic 2x2 fixed-pattern supersampling resolved in
+	// linear light for crisp silhouette and crease anti-aliasing.
+	SSAA   bool
+	Camera *Camera
 	// FrameBounds, when non-nil, overrides the scene's own bounding box for
 	// auto-camera framing. Useful when rendering two models from the exact same
 	// camera for pixel diffs.
@@ -85,6 +90,8 @@ type ProjectedSocket struct {
 type Result struct {
 	Image          *kimage.RGBA8     `json:"-"`
 	PNG            []byte            `json:"-"`
+	DepthBuffer    []float64         `json:"-"` // metric eye-Z in metres (+Inf for background), single views
+	ObjectIDs      []int32           `json:"-"` // glTF node index per pixel (-1 for background), single views
 	SHA256         string            `json:"sha256"`
 	Width          int               `json:"width"`
 	Height         int               `json:"height"`
@@ -118,10 +125,10 @@ func ParseMode(s string) (Mode, error) {
 		return ModeShaded, nil
 	}
 	switch m := Mode(strings.ToLower(strings.TrimSpace(s))); m {
-	case ModeShaded, ModeNormal, ModeDepth, ModeWireframe, ModeSilhouette:
+	case ModeShaded, ModeNormal, ModeDepth, ModeWireframe, ModeCrease, ModeObjectID, ModeSilhouette:
 		return m, nil
 	default:
-		return "", fmt.Errorf("render: unknown mode %q (use shaded, normal, depth, wireframe or silhouette)", s)
+		return "", fmt.Errorf("render: unknown mode %q (use shaded, normal, depth, wireframe, crease, object_id or silhouette)", s)
 	}
 }
 
@@ -231,8 +238,10 @@ func RenderDocument(doc *gltf.Document, opts Options) (*Result, error) {
 			c := autoCamera(opts.View, frameMin, frameMax, float64(opts.Width)/float64(opts.Height))
 			cam = &c
 		}
-		img, drawn, covered, socks := renderSingle(sc, opts.Width, opts.Height, opts.Mode, *cam, opts.ShowSockets, "")
+		img, zbuf, idbuf, drawn, covered, socks := renderSingleFull(sc, opts.Width, opts.Height, opts.Mode, *cam, opts.ShowSockets, "", opts.SSAA)
 		res.Image = img
+		res.DepthBuffer = zbuf
+		res.ObjectIDs = idbuf
 		res.TrianglesDrawn = drawn
 		res.CoveredPixels = covered
 		res.Sockets = socks
@@ -348,7 +357,7 @@ func renderSheet(sc *evaledScene, opts Options, frameMin, frameMax mesh.Vec3) (*
 	aspect := float64(tw) / float64(th)
 	for _, p := range panels {
 		cam := autoCamera(p.view, frameMin, frameMax, aspect)
-		tile, drawn, covered, _ := renderSingle(sc, tw, th, opts.Mode, cam, opts.ShowSockets, p.label)
+		tile, _, _, drawn, covered, _ := renderSingleFull(sc, tw, th, opts.Mode, cam, opts.ShowSockets, p.label, opts.SSAA)
 		totalDrawn += drawn
 		totalCovered += covered
 		blit(out, tile, p.ox, p.oy)

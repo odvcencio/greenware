@@ -3,7 +3,9 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -101,5 +103,143 @@ func TestMCPInitializeListAndTools(t *testing.T) {
 	}
 	if !foundImage {
 		t.Fatalf("greenware_render did not return an image/png ContentBlock: %+v", tr.Content)
+	}
+}
+
+func TestP22MCPSchemaValidationTypedEditsConflictAndCancel(t *testing.T) {
+	srv := NewServer("0.3.0-test")
+
+	// 1. Central schema validation rejects missing required fields and bad types with JSON-RPC -32602.
+	respMissing, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "tools/call",
+		Params: json.RawMessage(`{"name":"greenware_build","arguments":{}}`),
+	})
+	if respMissing.Error == nil || respMissing.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for missing required file, got: %+v", respMissing)
+	}
+	respBadType, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "tools/call",
+		Params: json.RawMessage(`{"name":"greenware_render","arguments":{"file":"a.gw","width":"wide"}}`),
+	})
+	if respBadType.Error == nil || respBadType.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for non-integer width, got: %+v", respBadType)
+	}
+
+	// 2. Context cancellation rejects immediately in Dispatch.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	respCancel, _ := srv.Dispatch(cctx, Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`3`), Method: "tools/list",
+	})
+	if respCancel.Error == nil || respCancel.Error.Code != -32000 {
+		t.Fatalf("expected -32000 on cancelled context, got: %+v", respCancel)
+	}
+
+	// 3. Typed ordered edits + base_source_sha optimistic concurrency check!
+	dir := t.TempDir()
+	gwPath := filepath.Join(dir, "part.gw")
+	src := `greenware 1
+
+asset part {
+  root = body
+  length = m
+  angle = deg
+  up = +y
+  forward = -z
+}
+
+param w : length = 0.2m
+
+material steel = pbr {
+  base = #8899aa
+  roughness = 0.4
+  metallic = 0.8
+}
+
+part body {
+  material = steel
+  box base {
+    size = (w, 0.1m, 0.2m)
+    rest_on = 0m
+  }
+}
+
+output main {
+  file = "part.glb"
+}
+`
+	if err := os.WriteFile(gwPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(src))
+	goodSHA := hex.EncodeToString(sum[:])
+
+	// Stale base_source_sha MUST fail with GW-CONFLICT and NOT write!
+	staleArgs, _ := json.Marshal(map[string]any{
+		"name": "greenware_edit",
+		"arguments": map[string]any{
+			"file":            gwPath,
+			"base_source_sha": "0000000000000000000000000000000000000000000000000000000000000000",
+			"edits":           []map[string]any{{"op": "set", "path": "param.w", "value": "0.35m"}},
+			"write":           true,
+		},
+	})
+	staleResp, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`4`), Method: "tools/call", Params: staleArgs,
+	})
+	rawStale, _ := json.Marshal(staleResp.Result)
+	if !strings.Contains(string(rawStale), "GW-CONFLICT") {
+		t.Fatalf("expected GW-CONFLICT for stale base_source_sha, got: %s", string(rawStale))
+	}
+
+	// Ordered typed edits (insert new block, then set a field inside the newly inserted block!) with valid base_source_sha!
+	orderedArgs, _ := json.Marshal(map[string]any{
+		"name": "greenware_edit",
+		"arguments": map[string]any{
+			"file":            gwPath,
+			"base_source_sha": goodSHA,
+			"edits": []map[string]any{
+				{"op": "insert", "parent": "body", "snippet": "box cap {\n    size = (0.1m, 0.05m, 0.1m)\n    at = (0m, 0.125m, 0m)\n  }"},
+				{"op": "set", "path": "body/cap.size", "value": "(0.12m, 0.06m, 0.12m)"},
+				{"op": "set", "path": "param.w", "value": "0.30m"},
+			},
+			"write": true,
+		},
+	})
+	ordResp, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`5`), Method: "tools/call", Params: orderedArgs,
+	})
+	if ordResp.Error != nil {
+		t.Fatalf("ordered typed edit RPC error: %+v", ordResp.Error)
+	}
+	rawOrd, _ := json.Marshal(ordResp.Result)
+	var tr ToolResult
+	_ = json.Unmarshal(rawOrd, &tr)
+	if tr.IsError {
+		t.Fatalf("ordered typed edit returned error: %s", tr.Content[0].Text)
+	}
+	disk, _ := os.ReadFile(gwPath)
+	if !strings.Contains(string(disk), "(0.12m, 0.06m, 0.12m)") || !strings.Contains(string(disk), "0.30m") {
+		t.Fatalf("ordered typed edits did not land on disk:\n%s", string(disk))
+	}
+
+	// 4. Verify greenware_render supports crease + ssaa + output on the edited .gw!
+	rendArgs, _ := json.Marshal(map[string]any{
+		"name": "greenware_render",
+		"arguments": map[string]any{
+			"file": gwPath, "output": "main", "lod": 0, "mode": "crease", "ssaa": true, "width": 64, "height": 64,
+		},
+	})
+	rendResp, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`6`), Method: "tools/call", Params: rendArgs,
+	})
+	if rendResp.Error != nil {
+		t.Fatalf("greenware_render crease+ssaa error: %+v", rendResp.Error)
+	}
+	rawRend, _ := json.Marshal(rendResp.Result)
+	var rtr ToolResult
+	_ = json.Unmarshal(rawRend, &rtr)
+	if rtr.IsError || len(rtr.Content) < 2 || rtr.Content[1].Type != "image" {
+		t.Fatalf("expected valid crease+ssaa PNG from greenware_render, got: %+v", rtr)
 	}
 }

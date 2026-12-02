@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -286,6 +287,11 @@ type Options struct {
 	// run it (greenware accept does); it reserves the decode, measure and
 	// outline tickets of the run it plans. Nil means no acceptance step.
 	Accept *ast.File
+	// Cache optionally reuses immutable local-space shape meshes across builds.
+	// Warm builds always produce bit-identical GLB bytes to cold builds.
+	Cache *MeshCache
+	// Context optionally cancels long-running elaboration (e.g. live slider previews).
+	Context context.Context
 }
 
 // Charge is one reserved ticket. Output, Level and Expect are the absent

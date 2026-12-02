@@ -163,14 +163,17 @@ type materialState struct {
 	emissive    [3]float64
 	doubleSided bool
 	alphaBlend  bool
+	alphaMask   bool
+	alphaCutoff float64
 	tex         *decodedTex
 }
 
 type renderTri struct {
-	p   [3]mesh.Vec3
-	n   [3]mesh.Vec3
-	uv  [3]mesh.Vec2
-	mat int
+	p      [3]mesh.Vec3
+	n      [3]mesh.Vec3
+	uv     [3]mesh.Vec2
+	mat    int
+	nodeID int32
 }
 
 type socketPoint struct {
@@ -324,10 +327,35 @@ func evalScene(doc *gltf.Document, clipName string, clipTime float64) (*evaledSc
 		walkVis(r, true)
 	}
 
-	// Decode textures and materials.
+	// Identify which embedded images are actually referenced by materials so we
+	// never waste work decoding unreferenced blobs, and preflight dimensions via
+	// DecodeConfig before allocating pixel buffers (preventing decompression bombs).
+	referencedImg := make([]bool, len(doc.Images))
+	for _, m := range doc.Materials {
+		if m.BaseColorTexture != nil && *m.BaseColorTexture >= 0 && *m.BaseColorTexture < len(doc.Textures) {
+			t := doc.Textures[*m.BaseColorTexture]
+			if t.Source != nil && *t.Source >= 0 && *t.Source < len(doc.Images) {
+				referencedImg[*t.Source] = true
+			}
+		}
+	}
+	const (
+		maxTexSide        = 8192
+		maxTexPixels      = int64(16 * 1024 * 1024)
+		maxTotalTexPixels = int64(64 * 1024 * 1024)
+	)
+	var totalDecodedPixels int64
 	texCache := make([]*decodedTex, len(doc.Images))
 	for i, im := range doc.Images {
-		if len(im.Data) == 0 {
+		if !referencedImg[i] || len(im.Data) == 0 {
+			continue
+		}
+		cfg, _, cfgErr := stdimg.DecodeConfig(bytes.NewReader(im.Data))
+		if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxTexSide || cfg.Height > maxTexSide {
+			continue
+		}
+		pxCount := int64(cfg.Width) * int64(cfg.Height)
+		if pxCount > maxTexPixels || totalDecodedPixels+pxCount > maxTotalTexPixels {
 			continue
 		}
 		dec, _, err := stdimg.Decode(bytes.NewReader(im.Data))
@@ -336,10 +364,21 @@ func evalScene(doc *gltf.Document, clipName string, clipTime float64) (*evaledSc
 		}
 		b := dec.Bounds()
 		tw, th := b.Dx(), b.Dy()
+		if tw <= 0 || th <= 0 || tw > maxTexSide || th > maxTexSide || int64(tw)*int64(th) > maxTexPixels {
+			continue
+		}
+		totalDecodedPixels += int64(tw) * int64(th)
 		pix := make([]uint8, 4*tw*th)
 		for y := 0; y < th; y++ {
 			for x := 0; x < tw; x++ {
 				r, g, bl, a := dec.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				// Unpremultiply straight alpha when semi-transparent so linear-light
+				// compositing never darkens alpha-blended edges.
+				if a > 0 && a < 0xffff {
+					r = min(0xffff, (r*0xffff)/a)
+					g = min(0xffff, (g*0xffff)/a)
+					bl = min(0xffff, (bl*0xffff)/a)
+				}
 				off := 4 * (y*tw + x)
 				pix[off] = uint8(r >> 8)
 				pix[off+1] = uint8(g >> 8)
@@ -358,6 +397,10 @@ func evalScene(doc *gltf.Document, clipName string, clipTime float64) (*evaledSc
 		roughness: 0.75,
 	})
 	for _, m := range doc.Materials {
+		cutoff := float64(m.AlphaCutoff)
+		if m.AlphaMode == gltf.AlphaMask && cutoff < 0 {
+			cutoff = 0.5
+		}
 		ms := materialState{
 			baseColor:   [4]float64{float64(m.BaseColor[0]), float64(m.BaseColor[1]), float64(m.BaseColor[2]), float64(m.BaseColor[3])},
 			metallic:    float64(m.Metallic),
@@ -365,6 +408,8 @@ func evalScene(doc *gltf.Document, clipName string, clipTime float64) (*evaledSc
 			emissive:    [3]float64{float64(m.EmissiveFactor[0]), float64(m.EmissiveFactor[1]), float64(m.EmissiveFactor[2])},
 			doubleSided: m.DoubleSided,
 			alphaBlend:  m.AlphaMode == gltf.AlphaBlend,
+			alphaMask:   m.AlphaMode == gltf.AlphaMask,
+			alphaCutoff: cutoff,
 		}
 		if m.BaseColorTexture != nil && *m.BaseColorTexture >= 0 && *m.BaseColorTexture < len(doc.Textures) {
 			t := doc.Textures[*m.BaseColorTexture]
@@ -530,10 +575,11 @@ func evalScene(doc *gltf.Document, clipName string, clipTime float64) (*evaledSc
 					na, nb, nc = fn, fn, fn
 				}
 				sc.tris = append(sc.tris, renderTri{
-					p:   [3]mesh.Vec3{pa, pb, pc},
-					n:   [3]mesh.Vec3{na, nb, nc},
-					uv:  [3]mesh.Vec2{uvs[ia], uvs[ib], uvs[ic]},
-					mat: matIdx,
+					p:      [3]mesh.Vec3{pa, pb, pc},
+					n:      [3]mesh.Vec3{na, nb, nc},
+					uv:     [3]mesh.Vec2{uvs[ia], uvs[ib], uvs[ic]},
+					mat:    matIdx,
+					nodeID: int32(i),
 				})
 			}
 
@@ -572,17 +618,29 @@ func (s *evaledScene) expandBounds(p mesh.Vec3) {
 }
 
 func nodeHidden(n *gltf.Node) bool {
-	raw, ok := n.Extensions["KHR_node_visibility"]
-	if !ok {
-		return false
+	if raw, ok := n.Extensions["KHR_node_visibility"]; ok {
+		var v struct {
+			Visible *bool `json:"visible"`
+		}
+		if json.Unmarshal(raw, &v) == nil && v.Visible != nil && !*v.Visible {
+			return true
+		}
 	}
-	var v struct {
-		Visible *bool `json:"visible"`
+	if len(n.Extras) > 0 {
+		var ex struct {
+			Visible *bool `json:"visible"`
+			Hidden  *bool `json:"hidden"`
+		}
+		if json.Unmarshal(n.Extras, &ex) == nil {
+			if ex.Visible != nil && !*ex.Visible {
+				return true
+			}
+			if ex.Hidden != nil && *ex.Hidden {
+				return true
+			}
+		}
 	}
-	if json.Unmarshal(raw, &v) != nil || v.Visible == nil {
-		return false
-	}
-	return !*v.Visible
+	return false
 }
 
 func unitOr(v, fallback mesh.Vec3) mesh.Vec3 {

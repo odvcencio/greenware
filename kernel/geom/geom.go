@@ -11,6 +11,7 @@ import (
 	"math"
 	"sort"
 
+	"m31labs.dev/greenware/det"
 	"m31labs.dev/greenware/kernel/mesh"
 )
 
@@ -174,7 +175,7 @@ func boxDistance(a, b box) float64 {
 		}
 		s += float64(d * d)
 	}
-	return math.Sqrt(s)
+	return det.Sqrt(s)
 }
 
 func triBox(t Tri) box {
@@ -347,3 +348,329 @@ func (b *BVH) PointDistance(p Vec) float64 {
 	rec(0)
 	return best
 }
+
+// rayHitsBox checks whether the ray orig + t*dir (t in [minT, maxT]) intersects bx.
+func rayHitsBox(orig, dir Vec, bx box, minT, maxT float64) bool {
+	tmin, tmax := minT, maxT
+	for k := 0; k < 3; k++ {
+		if dir[k] == 0 {
+			if orig[k] < bx.lo[k] || orig[k] > bx.hi[k] {
+				return false
+			}
+			continue
+		}
+		inv := 1.0 / dir[k]
+		t0 := float64((bx.lo[k] - orig[k]) * inv)
+		t1 := float64((bx.hi[k] - orig[k]) * inv)
+		if t0 > t1 {
+			t0, t1 = t1, t0
+		}
+		if t0 > tmin {
+			tmin = t0
+		}
+		if t1 < tmax {
+			tmax = t1
+		}
+		if tmax < tmin {
+			return false
+		}
+	}
+	return true
+}
+
+func vecLess(a, b Vec) bool {
+	if a[0] != b[0] {
+		return a[0] < b[0]
+	}
+	if a[1] != b[1] {
+		return a[1] < b[1]
+	}
+	return a[2] < b[2]
+}
+
+// rayTriIntersect returns (t, hit) for ray orig + t*dir (t > minT, t <= maxT).
+// When halfOpen is true, shared triangle boundaries use deterministic
+// coordinate-ordered edge ownership so parity rays never double-count edges.
+func rayTriIntersect(orig, dir Vec, tr Tri, minT, maxT float64, halfOpen bool) (float64, bool) {
+	e1 := mesh.Sub(tr[1], tr[0])
+	e2 := mesh.Sub(tr[2], tr[0])
+	pv := mesh.Cross(dir, e2)
+	d := mesh.Dot(e1, pv)
+	if d > -1e-14 && d < 1e-14 {
+		return 0, false
+	}
+	inv := 1.0 / d
+	s := mesh.Sub(orig, tr[0])
+	u := float64(mesh.Dot(s, pv) * inv)
+	if u < 0 || u > 1 {
+		return 0, false
+	}
+	qv := mesh.Cross(s, e1)
+	v := float64(mesh.Dot(dir, qv) * inv)
+	if v < 0 || u+v > 1 {
+		return 0, false
+	}
+	if halfOpen {
+		w := 1.0 - u - v
+		// Half-open boundary tie-break using each triangle's consistent CCW
+		// directed edge order:
+		//   v == 0 -> edge tr[0] -> tr[1]
+		//   w == 0 -> edge tr[1] -> tr[2]
+		//   u == 0 -> edge tr[2] -> tr[0]
+		// Adjacent consistently-wound triangles traverse their shared edge in
+		// opposite directions, so vecLess(start, end) is strictly mutually exclusive.
+		if v == 0 && !vecLess(tr[0], tr[1]) {
+			return 0, false
+		}
+		if w == 0 && !vecLess(tr[1], tr[2]) {
+			return 0, false
+		}
+		if u == 0 && !vecLess(tr[2], tr[0]) {
+			return 0, false
+		}
+	}
+	t := float64(mesh.Dot(e2, qv) * inv)
+	if t <= minT || t > maxT {
+		return 0, false
+	}
+	return t, true
+}
+
+// RayCast returns the closest intersection distance t in (minT, maxT] and the
+// hit triangle index along orig + t*dir, or hit=false if none.
+func (b *BVH) RayCast(orig, dir Vec, minT, maxT float64) (t float64, triIdx int, hit bool) {
+	if len(b.nodes) == 0 {
+		return 0, -1, false
+	}
+	bestT := maxT
+	bestIdx := -1
+	var rec func(idx int32)
+	rec = func(idx int32) {
+		n := &b.nodes[idx]
+		if !rayHitsBox(orig, dir, n.box, minT, bestT) {
+			return
+		}
+		if n.left < 0 {
+			for _, i := range b.order[n.first : n.first+n.n] {
+				if ht, ok := rayTriIntersect(orig, dir, b.tris[i], minT, bestT, false); ok {
+					if ht < bestT || (ht == bestT && (bestIdx < 0 || int(i) < bestIdx)) {
+						bestT = ht
+						bestIdx = int(i)
+					}
+				}
+			}
+			return
+		}
+		rec(n.left)
+		rec(n.right)
+	}
+	rec(0)
+	if bestIdx < 0 {
+		return 0, -1, false
+	}
+	return bestT, bestIdx, true
+}
+
+// RayParity counts intersections of ray orig + t*dir (t > 1e-9) with all
+// triangles in the BVH in O(log N) expected time using deterministic half-open
+// edge tie-breaking.
+func (b *BVH) RayParity(orig, dir Vec) int {
+	if len(b.nodes) == 0 {
+		return 0
+	}
+	inf := math.Inf(1)
+	hits := 0
+	var rec func(idx int32)
+	rec = func(idx int32) {
+		n := &b.nodes[idx]
+		if !rayHitsBox(orig, dir, n.box, 1e-9, inf) {
+			return
+		}
+		if n.left < 0 {
+			for _, i := range b.order[n.first : n.first+n.n] {
+				if _, ok := rayTriIntersect(orig, dir, b.tris[i], 1e-9, inf, true); ok {
+					hits++
+				}
+			}
+			return
+		}
+		rec(n.left)
+		rec(n.right)
+	}
+	rec(0)
+	return hits
+}
+
+// PointInside tests whether p lies strictly inside a closed triangle mesh using
+// BVH-accelerated 3-ray majority parity along fixed irrational directions.
+func (b *BVH) PointInside(p Vec) bool {
+	if len(b.nodes) == 0 {
+		return false
+	}
+	root := b.nodes[0].box
+	if p[0] < root.lo[0] || p[0] > root.hi[0] ||
+		p[1] < root.lo[1] || p[1] > root.hi[1] ||
+		p[2] < root.lo[2] || p[2] > root.hi[2] {
+		return false
+	}
+	dirs := [3]Vec{
+		mesh.Normalize(Vec{1.0, 0.13729, 0.21947}),
+		mesh.Normalize(Vec{0.19381, 1.0, 0.27183}),
+		mesh.Normalize(Vec{0.23147, 0.16180, 1.0}),
+	}
+	insideVotes := 0
+	for _, dir := range dirs {
+		if b.RayParity(p, dir)%2 == 1 {
+			insideVotes++
+		}
+	}
+	return insideVotes >= 2
+}
+
+// ClosestPoint returns the closest point on the BVH triangle surface to p,
+// its Euclidean distance, and the winning triangle index (-1 if empty).
+func (b *BVH) ClosestPoint(p Vec) (closest Vec, dist float64, triIdx int) {
+	if len(b.nodes) == 0 {
+		return Vec{}, math.Inf(1), -1
+	}
+	pb := box{lo: p, hi: p}
+	best := math.Inf(1)
+	bestIdx := -1
+	var bestPt Vec
+	var rec func(idx int32)
+	rec = func(idx int32) {
+		n := &b.nodes[idx]
+		if boxDistance(pb, n.box) >= best {
+			return
+		}
+		if n.left < 0 {
+			for _, i := range b.order[n.first : n.first+n.n] {
+				tr := b.tris[i]
+				q := closestOnTri(p, tr[0], tr[1], tr[2])
+				d := mesh.Len(mesh.Sub(p, q))
+				if d < best || (d == best && (bestIdx < 0 || int(i) < bestIdx)) {
+					best = d
+					bestPt = q
+					bestIdx = int(i)
+					if best == 0 {
+						return
+					}
+				}
+			}
+			return
+		}
+		dl := boxDistance(pb, b.nodes[n.left].box)
+		dr := boxDistance(pb, b.nodes[n.right].box)
+		if dl <= dr {
+			if dl < best {
+				rec(n.left)
+			}
+			if dr < best {
+				rec(n.right)
+			}
+		} else {
+			if dr < best {
+				rec(n.right)
+			}
+			if dl < best {
+				rec(n.left)
+			}
+		}
+	}
+	rec(0)
+	return bestPt, best, bestIdx
+}
+
+// segSegClosest returns the closest points (c1 on p1-q1, c2 on p2-q2) and their distance.
+func segSegClosest(p1, q1, p2, q2 Vec) (Vec, Vec, float64) {
+	d1, d2, r := mesh.Sub(q1, p1), mesh.Sub(q2, p2), mesh.Sub(p1, p2)
+	a, e, f := mesh.Dot(d1, d1), mesh.Dot(d2, d2), mesh.Dot(d2, r)
+	const eps = 1e-18
+	var s, t float64
+	switch {
+	case a <= eps && e <= eps:
+		return p1, p2, mesh.Len(r)
+	case a <= eps:
+		s, t = 0, clamp01(f/e)
+	default:
+		c := mesh.Dot(d1, r)
+		if e <= eps {
+			t, s = 0, clamp01(-c/a)
+		} else {
+			b := mesh.Dot(d1, d2)
+			den := float64(a*e) - float64(b*b)
+			if den > 0 {
+				s = clamp01((float64(b*f) - float64(c*e)) / den)
+			}
+			t = (float64(b*s) + f) / e
+			switch {
+			case t < 0:
+				t, s = 0, clamp01(-c/a)
+			case t > 1:
+				t, s = 1, clamp01((b-c)/a)
+			}
+		}
+	}
+	c1 := mesh.Add(p1, mesh.Scale(d1, s))
+	c2 := mesh.Add(p2, mesh.Scale(d2, t))
+	return c1, c2, mesh.Len(mesh.Sub(c1, c2))
+}
+
+func segmentTriHitPoint(p, q Vec, tr Tri) (Vec, bool) {
+	d := mesh.Sub(q, p)
+	e1, e2 := mesh.Sub(tr[1], tr[0]), mesh.Sub(tr[2], tr[0])
+	pv := mesh.Cross(d, e2)
+	dt := mesh.Dot(e1, pv)
+	if dt > -1e-18 && dt < 1e-18 {
+		return Vec{}, false
+	}
+	inv := 1 / dt
+	s := mesh.Sub(p, tr[0])
+	u := float64(mesh.Dot(s, pv) * inv)
+	if u < -1e-9 || u > 1+1e-9 {
+		return Vec{}, false
+	}
+	qv := mesh.Cross(s, e1)
+	v := float64(mesh.Dot(d, qv) * inv)
+	if v < -1e-9 || u+v > 1+1e-9 {
+		return Vec{}, false
+	}
+	t := float64(mesh.Dot(e2, qv) * inv)
+	if t < 0 || t > 1 {
+		return Vec{}, false
+	}
+	return mesh.Add(p, mesh.Scale(d, t)), true
+}
+
+// TriClosestPair returns witness points (pA on a, pB on b) achieving TriDistance(a, b).
+func TriClosestPair(a, b Tri) (pA, pB Vec, dist float64) {
+	for i := 0; i < 3; i++ {
+		if hit, ok := segmentTriHitPoint(a[i], a[(i+1)%3], b); ok {
+			return hit, hit, 0
+		}
+		if hit, ok := segmentTriHitPoint(b[i], b[(i+1)%3], a); ok {
+			return hit, hit, 0
+		}
+	}
+	best := math.Inf(1)
+	for i := 0; i < 3; i++ {
+		qb := closestOnTri(a[i], b[0], b[1], b[2])
+		if d := mesh.Len(mesh.Sub(a[i], qb)); d < best {
+			best, pA, pB = d, a[i], qb
+		}
+		qa := closestOnTri(b[i], a[0], a[1], a[2])
+		if d := mesh.Len(mesh.Sub(qa, b[i])); d < best {
+			best, pA, pB = d, qa, b[i]
+		}
+		for j := 0; j < 3; j++ {
+			c1, c2, d := segSegClosest(a[i], a[(i+1)%3], b[j], b[(j+1)%3])
+			if d < best {
+				best, pA, pB = d, c1, c2
+			}
+		}
+	}
+	return pA, pB, best
+}
+
+// Tris returns the triangle slice held by the BVH.
+func (b *BVH) Tris() []Tri { return b.tris }

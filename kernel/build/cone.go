@@ -48,6 +48,19 @@ func Cone(p ConeParams) (*mesh.Mesh, error) {
 	if err != nil {
 		return nil, err
 	}
+	// When TopRadius == 0 (sharp cone apex), revolve collapses the pole normal to
+	// (0,1,0) even though every sector has its own apex corner. Assign each
+	// sector's true outward radial+axial slope normal so specular/shading at the
+	// cone tip is accurate without flat-pole artifacts.
+	if p.TopRadius == 0 {
+		for i := 0; i < n; i++ {
+			midTheta := float64((float64(i) + 0.5) * (6.283185307179586 / float64(n)))
+			st, ct := det.Sin(midTheta), det.Cos(midTheta)
+			apexN := mesh.Vec3{float64(nr * st), ny, float64(nr * ct)}
+			// Locate the apex corner of sector i (row 1, interval i).
+			rv.m.Corners[rv.corner(1, i)].Normal = apexN
+		}
+	}
 	if p.Caps {
 		addCap(rv, 0, p.Radius, false)
 		if p.TopRadius > 0 {

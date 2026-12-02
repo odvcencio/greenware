@@ -53,22 +53,45 @@ func Subdivide(m *mesh.Mesh, opts SubdivideOptions) (*mesh.Mesh, error) {
 		return nil, fmt.Errorf("build: subdivide levels %d exceeds safety limit 4", opts.Levels)
 	}
 
-	// Step 1: Weld coincident positions deterministically so UV/normal seam
-	// duplicates become shared topological vertices.
-	verts, posRemap := weldMeshPositions(m, 1e-7)
+	// Step 1: Weld coincident positions deterministically PER SHELL so UV/normal
+	// seam duplicates within a shell become shared topological vertices without
+	// ever joining touching distinct shells before subdivision!
+	type shellWeldKey struct {
+		x, y, z int64
+		shell   int32
+	}
+	const weldEps = 1e-7
+	keyToIdx := make(map[shellWeldKey]int32, len(m.Positions))
+	verts := make([]mesh.Vec3, 0, len(m.Positions))
+	weldPos := func(posIdx int32, sh int32) int32 {
+		p := m.Positions[posIdx]
+		k := shellWeldKey{
+			x:     int64(math.RoundToEven(p[0] / weldEps)),
+			y:     int64(math.RoundToEven(p[1] / weldEps)),
+			z:     int64(math.RoundToEven(p[2] / weldEps)),
+			shell: sh,
+		}
+		if idx, ok := keyToIdx[k]; ok {
+			return idx
+		}
+		idx := int32(len(verts))
+		verts = append(verts, p)
+		keyToIdx[k] = idx
+		return idx
+	}
 
 	// Extract triangle faces with UV coordinates per corner.
 	triFaces := make([]subFace, 0, len(m.Tris))
 	for ti, tr := range m.Tris {
-		v0 := posRemap[m.Corners[tr[0]].Pos]
-		v1 := posRemap[m.Corners[tr[1]].Pos]
-		v2 := posRemap[m.Corners[tr[2]].Pos]
-		if v0 == v1 || v1 == v2 || v2 == v0 {
-			continue
-		}
 		sh := int32(0)
 		if ti < len(m.Shell) {
 			sh = m.Shell[ti]
+		}
+		v0 := weldPos(m.Corners[tr[0]].Pos, sh)
+		v1 := weldPos(m.Corners[tr[1]].Pos, sh)
+		v2 := weldPos(m.Corners[tr[2]].Pos, sh)
+		if v0 == v1 || v1 == v2 || v2 == v0 {
+			continue
 		}
 		triFaces = append(triFaces, subFace{
 			verts: []int32{v0, v1, v2},
@@ -213,11 +236,11 @@ func mergeCoplanarQuads(verts []mesh.Vec3, tris []subFace) []subFace {
 			if !ok {
 				edgeTris[ek] = pair{f0: fi, f1: -1}
 				edgeList = append(edgeList, ek)
-			} else if p.f1 < 0 {
+			} else if p.f1 == -1 {
 				p.f1 = fi
 				edgeTris[ek] = p
 			} else {
-				p.f1 = -2 // non-manifold, skip
+				p.f1 = -2 // non-manifold (>= 3 incident faces), permanently ineligible
 				edgeTris[ek] = p
 			}
 		}
@@ -251,6 +274,14 @@ func mergeCoplanarQuads(verts []mesh.Vec3, tris []subFace) []subFace {
 		vC := f0.verts[(i0+2)%3]
 		vD := f1.verts[(i1+2)%3]
 		if f1.verts[i1] != vB || f1.verts[(i1+1)%3] != vA {
+			continue
+		}
+		// Preserve UV chart seams: do not merge two triangles across an edge if
+		// their corner UVs disagree along the shared vertices vA or vB.
+		uvA0, uvB0 := f0.uvs[i0], f0.uvs[(i0+1)%3]
+		uvB1, uvA1 := f1.uvs[i1], f1.uvs[(i1+1)%3]
+		if math.Abs(uvA0[0]-uvA1[0]) > 1e-5 || math.Abs(uvA0[1]-uvA1[1]) > 1e-5 ||
+			math.Abs(uvB0[0]-uvB1[0]) > 1e-5 || math.Abs(uvB0[1]-uvB1[1]) > 1e-5 {
 			continue
 		}
 		// Check convexity: cross products at all 4 quad corners align with face normal.

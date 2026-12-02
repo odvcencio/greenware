@@ -204,5 +204,33 @@ func (r *run) templateCall(c *ast.TemplateCall, sc *scope) []*Node {
 	r.tstack = append(r.tstack, t)
 	defer func() { r.tstack = r.tstack[:len(r.tstack)-1] }()
 	bs := r.bodyScope(inner, t.Items)
-	return r.items(t.Items, bs)
+	out := r.items(t.Items, bs)
+	callArgs := make(map[string]units.Value, len(t.Params))
+	for _, p := range t.Params {
+		if b := inner.names[p.Name.Name]; b != nil && b.value.Valid() {
+			callArgs[p.Name.Name] = b.value
+		}
+	}
+	stampCallOrigin(out, c.Name, c.Span, callArgs)
+	return out
+}
+
+func stampCallOrigin(nodes []*Node, callName string, callSpan diag.Span, callArgs map[string]units.Value) {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.Origin == nil {
+			n.Origin = &Origin{}
+		}
+		// Outer call site in the caller's file is the authoritative authoring handle.
+		n.Origin.CallName = callName
+		n.Origin.CallSpan = callSpan
+		n.Origin.CallArgs = callArgs
+		stampCallOrigin(n.Children, callName, callSpan, callArgs)
+		stampCallOrigin(n.Else, callName, callSpan, callArgs)
+		for _, cp := range n.Copies {
+			stampCallOrigin(cp, callName, callSpan, callArgs)
+		}
+	}
 }

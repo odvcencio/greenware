@@ -20,6 +20,7 @@ type TorusParams struct {
 	MinorRadius   float64
 	MajorSegments int // steps around the major ring (>= 3)
 	MinorSegments int // steps around the minor tube (>= 3)
+	ArcStart      float64
 	Arc           float64
 }
 
@@ -88,7 +89,7 @@ func Torus(p TorusParams) (*mesh.Mesh, error) {
 	ringCorner := make([][]int32, maj+1)
 	for i := 0; i <= maj; i++ {
 		u := float64(i) / float64(maj)
-		theta := float64(u * arc)
+		theta := p.ArcStart + float64(u*arc)
 		st, ct := det.Sin(theta), det.Cos(theta)
 		// Radial direction (st, 0, ct) matches revolve (+Z at theta=0, toward +X).
 		ringPos[i] = make([]int32, minSeg)
@@ -148,8 +149,8 @@ func Torus(p TorusParams) (*mesh.Mesh, error) {
 			m.Shell = append(m.Shell, 0)
 		}
 	}
-	addTorusCap(0, 0, false)
-	addTorusCap(maj, arc, true)
+	addTorusCap(0, p.ArcStart, false)
+	addTorusCap(maj, p.ArcStart+arc, true)
 	return place(m, p.Axis, p.Centre), nil
 }
 

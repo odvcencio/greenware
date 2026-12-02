@@ -52,7 +52,7 @@ func (r *run) parts() {
 }
 
 func (r *run) part(p *ast.Part, parent *scope) *Node {
-	n := &Node{Kind: "part", Name: p.Name.Name, Pair: p.Pair.Name}
+	n := &Node{Kind: "part", Name: p.Name.Name, Pair: p.Pair.Name, Origin: &Origin{Span: p.Span}}
 	sc := r.bodyScope(parent, p.Items)
 	n.Fields = r.fields(docKind("part"), p.Settings, sc, p.Name.Span)
 	n.Children = r.items(p.Items, sc)
@@ -75,7 +75,7 @@ func (r *run) items(items []ast.Item, sc *scope) []*Node {
 			out = append(out, r.mirror(n, sc, registry.CtxPart))
 		case *ast.Socket:
 			k, _ := registry.Lookup(registry.CtxPart, "socket")
-			out = append(out, &Node{Kind: "socket", Name: n.Name.Name, Pair: n.Pair.Name, Fields: r.fields(k, n.Settings, sc, n.Name.Span)})
+			out = append(out, &Node{Kind: "socket", Name: n.Name.Name, Pair: n.Pair.Name, Fields: r.fields(k, n.Settings, sc, n.Name.Span), Origin: &Origin{Span: n.Span}})
 		case *ast.Collider:
 			out = append(out, r.collider(n, sc))
 		case *ast.When:
@@ -128,7 +128,7 @@ func (r *run) when(w *ast.When, sc *scope) []*Node {
 
 func (r *run) shape(s *ast.Shape, sc *scope) *Node {
 	k, _ := registry.Lookup(registry.CtxPart, s.Kind)
-	n := &Node{Kind: s.Kind, Name: s.Name.Name, Pair: s.Pair.Name}
+	n := &Node{Kind: s.Kind, Name: s.Name.Name, Pair: s.Pair.Name, Origin: &Origin{Span: s.Span}}
 	n.Fields = r.fields(k, s.Settings, sc, s.KindSpan)
 	var rowsOK bool
 	if k.Name == "loft" {

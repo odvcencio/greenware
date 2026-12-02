@@ -163,12 +163,14 @@ type bspNode struct {
 	polys    []bspPoly
 }
 
-func newBSPNode(polys []bspPoly) *bspNode {
+func newBSPNode(polys []bspPoly) (*bspNode, error) {
 	n := &bspNode{}
 	if len(polys) > 0 {
-		n.build(polys, 0)
+		if err := n.build(polys, 0); err != nil {
+			return nil, err
+		}
 	}
-	return n
+	return n, nil
 }
 
 func (n *bspNode) invert() {
@@ -228,37 +230,90 @@ func (n *bspNode) allPolys() []bspPoly {
 	return out
 }
 
-func (n *bspNode) build(polys []bspPoly, depth int) {
+const maxBSPDepth = 96
+
+func (n *bspNode) build(polys []bspPoly, depth int) error {
 	if len(polys) == 0 {
-		return
+		return nil
 	}
 	if !n.hasPlane {
-		// Pick deterministic middle polygon plane to reduce worst-case tree depth.
-		n.plane = polys[len(polys)/2].plane
+		// Pick deterministic best-balanced splitter plane among sampled candidates
+		// to minimize tree depth and avoid degenerate splits.
+		n.plane = chooseDeterministicSplitter(polys)
 		n.hasPlane = true
 	}
 	var front, back []bspPoly
 	for _, p := range polys {
 		n.plane.splitPoly(p, &n.polys, &n.polys, &front, &back)
 	}
-	if depth >= 64 {
-		// Depth guard prevents pathological recursion on degenerate coplanar meshes.
-		n.polys = append(n.polys, front...)
-		n.polys = append(n.polys, back...)
-		return
+	if depth >= maxBSPDepth && (len(front) > 0 || len(back) > 0) {
+		return fmt.Errorf("build: boolean BSP partition depth budget (%d) exceeded; simplify operands or use volumetric boolean resolution", maxBSPDepth)
 	}
 	if len(front) > 0 {
 		if n.front == nil {
 			n.front = &bspNode{}
 		}
-		n.front.build(front, depth+1)
+		if err := n.front.build(front, depth+1); err != nil {
+			return err
+		}
 	}
 	if len(back) > 0 {
 		if n.back == nil {
 			n.back = &bspNode{}
 		}
-		n.back.build(back, depth+1)
+		if err := n.back.build(back, depth+1); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// chooseDeterministicSplitter picks a plane from polys that minimizes splits
+// and imbalance across a deterministic stride of candidate splitters.
+func chooseDeterministicSplitter(polys []bspPoly) bspPlane {
+	n := len(polys)
+	if n <= 3 {
+		return polys[n/2].plane
+	}
+	step := 1
+	if n > 12 {
+		step = n / 12
+	}
+	bestIdx := n / 2
+	bestScore := int64(1 << 60)
+	for ci := 0; ci < n; ci += step {
+		pl := polys[ci].plane
+		var nf, nb, ns int64
+		for j := 0; j < n; j++ {
+			var polyType int
+			for _, v := range polys[j].verts {
+				t := mesh.Dot(pl.n, v) - pl.w
+				if t < -bspEps {
+					polyType |= 2
+				} else if t > bspEps {
+					polyType |= 1
+				}
+			}
+			switch polyType {
+			case 1:
+				nf++
+			case 2:
+				nb++
+			case 3:
+				ns++
+			}
+		}
+		diff := nf - nb
+		if diff < 0 {
+			diff = -diff
+		}
+		score := ns*4 + diff
+		if score < bestScore {
+			bestScore = score
+			bestIdx = ci
+		}
+	}
+	return polys[bestIdx].plane
 }
 
 func meshToBSPPolys(m *mesh.Mesh) []bspPoly {
@@ -275,8 +330,14 @@ func meshToBSPPolys(m *mesh.Mesh) []bspPoly {
 }
 
 func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
-	a := newBSPNode(meshToBSPPolys(meshA))
-	b := newBSPNode(meshToBSPPolys(meshB))
+	a, err := newBSPNode(meshToBSPPolys(meshA))
+	if err != nil {
+		return nil, err
+	}
+	b, err := newBSPNode(meshToBSPPolys(meshB))
+	if err != nil {
+		return nil, err
+	}
 
 	switch op {
 	case BoolUnion:
@@ -285,7 +346,9 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 		b.invert()
 		b.clipTo(a)
 		b.invert()
-		a.build(b.allPolys(), 0)
+		if err := a.build(b.allPolys(), 0); err != nil {
+			return nil, err
+		}
 	case BoolSubtract:
 		a.invert()
 		a.clipTo(b)
@@ -293,7 +356,9 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 		b.invert()
 		b.clipTo(a)
 		b.invert()
-		a.build(b.allPolys(), 0)
+		if err := a.build(b.allPolys(), 0); err != nil {
+			return nil, err
+		}
 		a.invert()
 	case BoolIntersect:
 		a.invert()
@@ -301,7 +366,9 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 		b.invert()
 		a.clipTo(b)
 		b.clipTo(a)
-		a.build(b.allPolys(), 0)
+		if err := a.build(b.allPolys(), 0); err != nil {
+			return nil, err
+		}
 		a.invert()
 	default:
 		return nil, fmt.Errorf("build: unknown boolean op %d", op)
@@ -312,8 +379,8 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 		return nil, errors.New("build: boolean operation produced empty geometry")
 	}
 
-	// Weld vertices deterministically (lookup-only map, never iterated) and
-	// triangulate each convex polygon with crisp outward normals.
+	// Weld vertices deterministically (lookup-only map, never iterated), split
+	// T-junctions along polygon edges, and triangulate each convex polygon.
 	const eps = 1e-6
 	keyMap := make(map[weldKey]int32, len(polys)*3)
 	out := &mesh.Mesh{}
@@ -332,11 +399,15 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 		return idx
 	}
 
+	type weldedPoly struct {
+		ids []int32
+		nrm mesh.Vec3
+	}
+	wPolys := make([]weldedPoly, 0, len(polys))
 	for _, poly := range polys {
 		if len(poly.verts) < 3 {
 			continue
 		}
-		// Deduplicate consecutive identical welded positions.
 		pIdxs := make([]int32, 0, len(poly.verts))
 		for _, v := range poly.verts {
 			pi := addPos(v)
@@ -350,8 +421,60 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 		if len(pIdxs) < 3 {
 			continue
 		}
-		nrm := poly.plane.n
+		wPolys = append(wPolys, weldedPoly{ids: pIdxs, nrm: poly.plane.n})
+	}
+	for pi := range wPolys {
+		wPolys[pi].ids = splitPolyTJunctions(wPolys[pi].ids, out.Positions)
+	}
+
+	for _, wp := range wPolys {
+		pIdxs := wp.ids
+		nrm := wp.nrm
+		if len(pIdxs) < 3 {
+			continue
+		}
+		// Check whether fanning from pIdxs[0] would skip a collinear edge vertex
+		// (re-introducing a T-junction). If so, triangulate from the strictly
+		// interior polygon centroid so EVERY conforming boundary segment is
+		// preserved with non-zero area and matched interior spokes.
+		needCentroid := false
 		p0 := out.Positions[pIdxs[0]]
+		for i := 1; i+1 < len(pIdxs); i++ {
+			cr := mesh.Cross(mesh.Sub(out.Positions[pIdxs[i]], p0), mesh.Sub(out.Positions[pIdxs[i+1]], p0))
+			if det.Sqrt(float64(cr[0]*cr[0])+float64(cr[1]*cr[1])+float64(cr[2]*cr[2])) < 1e-12 {
+				needCentroid = true
+				break
+			}
+		}
+		if needCentroid {
+			var c mesh.Vec3
+			for _, id := range pIdxs {
+				c = mesh.Add(c, out.Positions[id])
+			}
+			inv := 1.0 / float64(len(pIdxs))
+			c = mesh.Vec3{float64(c[0] * inv), float64(c[1] * inv), float64(c[2] * inv)}
+			cIdx := addPos(c)
+			for i := 0; i < len(pIdxs); i++ {
+				ia := pIdxs[i]
+				ib := pIdxs[(i+1)%len(pIdxs)]
+				if ia == cIdx || ib == cIdx || ia == ib {
+					continue
+				}
+				cr := mesh.Cross(mesh.Sub(out.Positions[ia], c), mesh.Sub(out.Positions[ib], c))
+				if det.Sqrt(float64(cr[0]*cr[0])+float64(cr[1]*cr[1])+float64(cr[2]*cr[2])) < 1e-12 {
+					continue
+				}
+				base := int32(len(out.Corners))
+				out.Corners = append(out.Corners,
+					mesh.Corner{Pos: cIdx, Normal: nrm},
+					mesh.Corner{Pos: ia, Normal: nrm},
+					mesh.Corner{Pos: ib, Normal: nrm},
+				)
+				out.Tris = append(out.Tris, mesh.Tri{base, base + 1, base + 2})
+				out.Shell = append(out.Shell, 0)
+			}
+			continue
+		}
 		for i := 1; i+1 < len(pIdxs); i++ {
 			p1, p2 := out.Positions[pIdxs[i]], out.Positions[pIdxs[i+1]]
 			cr := mesh.Cross(mesh.Sub(p1, p0), mesh.Sub(p2, p0))
@@ -372,6 +495,10 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 	if len(out.Tris) == 0 {
 		return nil, errors.New("build: boolean operation produced zero triangles")
 	}
+	if rep := mesh.AnalyzeManufacturability(out); !rep.Watertight || rep.SelfIntersectingPairs > 0 {
+		return nil, fmt.Errorf("build: boolean BSP produced invalid solid topology (boundary=%d non_manifold=%d orient=%d verts=%d rev=%d self_isect=%d); use volumetric boolean resolution",
+			rep.BoundaryEdges, rep.NonManifoldEdges, rep.NonManifoldOrientationEdge, rep.NonManifoldVertices, rep.ReversedShells, rep.SelfIntersectingPairs)
+	}
 	u, err := out.ProjectUV(mesh.ProjBox, mesh.ProjectOptions{Axis: 1})
 	if err != nil {
 		return out, nil
@@ -379,7 +506,70 @@ func booleanBSP(op BooleanOp, meshA, meshB *mesh.Mesh) (*mesh.Mesh, error) {
 	return u, nil
 }
 
-// ---- Watertight BVH-SDF Surface Nets CSG -------------------------------------
+// splitPolyTJunctions inserts any welded vertex from allPos that lies strictly
+// on a polygon edge (within 1e-5 m) so adjoining faces share conforming edges.
+func splitPolyTJunctions(ids []int32, allPos []mesh.Vec3) []int32 {
+	const tol = 1e-5
+	const tol2 = float64(tol * tol)
+	out := make([]int32, 0, len(ids)+4)
+	n := len(ids)
+	for i := 0; i < n; i++ {
+		ia := ids[i]
+		ib := ids[(i+1)%n]
+		out = append(out, ia)
+		pa, pb := allPos[ia], allPos[ib]
+		ab := mesh.Sub(pb, pa)
+		len2 := mesh.Dot(ab, ab)
+		if len2 < 1e-14 {
+			continue
+		}
+		loX, hiX := math.Min(pa[0], pb[0])-tol, math.Max(pa[0], pb[0])+tol
+		loY, hiY := math.Min(pa[1], pb[1])-tol, math.Max(pa[1], pb[1])+tol
+		loZ, hiZ := math.Min(pa[2], pb[2])-tol, math.Max(pa[2], pb[2])+tol
+
+		type hit struct {
+			id int32
+			t  float64
+		}
+		var mids []hit
+		for k, pk := range allPos {
+			ik := int32(k)
+			if ik == ia || ik == ib {
+				continue
+			}
+			if pk[0] < loX || pk[0] > hiX || pk[1] < loY || pk[1] > hiY || pk[2] < loZ || pk[2] > hiZ {
+				continue
+			}
+			ap := mesh.Sub(pk, pa)
+			t := mesh.Dot(ap, ab) / len2
+			if t <= 1e-5 || t >= 1-1e-5 {
+				continue
+			}
+			proj := mesh.Add(pa, mesh.Scale(ab, t))
+			diff := mesh.Sub(pk, proj)
+			if mesh.Dot(diff, diff) <= tol2 {
+				mids = append(mids, hit{id: ik, t: t})
+			}
+		}
+		for a := 1; a < len(mids); a++ {
+			cur := mids[a]
+			b := a - 1
+			for b >= 0 && (mids[b].t > cur.t || (mids[b].t == cur.t && mids[b].id > cur.id)) {
+				mids[b+1] = mids[b]
+				b--
+			}
+			mids[b+1] = cur
+		}
+		for _, m := range mids {
+			if out[len(out)-1] != m.id {
+				out = append(out, m.id)
+			}
+		}
+	}
+	return out
+}
+
+// ---- Watertight BVH-SDF Dual Contouring CSG ---------------------------------
 
 func meshToGeomTris(m *mesh.Mesh) []geom.Tri {
 	tris := make([]geom.Tri, len(m.Tris))
@@ -390,116 +580,108 @@ func meshToGeomTris(m *mesh.Mesh) []geom.Tri {
 	return tris
 }
 
-// pointInsideMesh determines whether p is strictly inside a closed mesh via
-// deterministic 3-ray majority parity along non-axis-aligned directions so
-// grazing an edge or vertex on one ray never flips classification.
-func pointInsideMesh(p mesh.Vec3, tris []geom.Tri) bool {
-	dirs := [3]mesh.Vec3{
-		mesh.Normalize(mesh.Vec3{1.0, 0.13729, 0.21947}),
-		mesh.Normalize(mesh.Vec3{0.19381, 1.0, 0.27183}),
-		mesh.Normalize(mesh.Vec3{0.23147, 0.16180, 1.0}),
-	}
-	insideVotes := 0
-	for _, dir := range dirs {
-		hits := 0
-		for _, tr := range tris {
-			if rayHitsTri(p, dir, tr) {
-				hits++
-			}
-		}
-		if hits%2 == 1 {
-			insideVotes++
-		}
-	}
-	return insideVotes >= 2
-}
-
-func rayHitsTri(orig, dir mesh.Vec3, tr geom.Tri) bool {
-	e1 := mesh.Sub(tr[1], tr[0])
-	e2 := mesh.Sub(tr[2], tr[0])
-	pv := mesh.Cross(dir, e2)
-	d := mesh.Dot(e1, pv)
-	if d > -1e-14 && d < 1e-14 {
-		return false
-	}
-	inv := 1.0 / d
-	s := mesh.Sub(orig, tr[0])
-	u := float64(mesh.Dot(s, pv) * inv)
-	if u < 0 || u > 1 {
-		return false
-	}
-	qv := mesh.Cross(s, e1)
-	v := float64(mesh.Dot(dir, qv) * inv)
-	if v < 0 || u+v > 1 {
-		return false
-	}
-	t := float64(mesh.Dot(e2, qv) * inv)
-	return t > 1e-9
-}
-
 func booleanVolumetric(op BooleanOp, meshA, meshB *mesh.Mesh, res int) (*mesh.Mesh, error) {
-	if res < 8 || res > 128 {
-		return nil, fmt.Errorf("build: volumetric boolean resolution %d must be in 8..128", res)
-	}
-	trisA := meshToGeomTris(meshA)
-	trisB := meshToGeomTris(meshB)
-	bvhA := geom.NewBVH(trisA)
-	bvhB := geom.NewBVH(trisB)
+	return BooleanVolumetricMulti(op, []*mesh.Mesh{meshA, meshB}, res)
+}
 
-	loA, hiA, okA := meshA.Bounds()
-	loB, hiB, okB := meshB.Bounds()
-	if !okA || !okB {
-		return nil, errors.New("build: boolean operand has empty bounds")
+// BooleanVolumetricMulti composes two or more closed solids in one signed-distance
+// field pass using BVH-accelerated O(log N) distance + parity queries and extracts
+// a single watertight mesh, avoiding iterative re-meshing drift across operands.
+func BooleanVolumetricMulti(op BooleanOp, operands []*mesh.Mesh, res int) (*mesh.Mesh, error) {
+	return BooleanVolumetricMultiCancel(op, operands, res, nil)
+}
+
+// BooleanVolumetricMultiCancel is BooleanVolumetricMulti with an optional
+// cancellation hook checked per Z-slice and full solid-topology validation.
+func BooleanVolumetricMultiCancel(op BooleanOp, operands []*mesh.Mesh, res int, cancel func() bool) (*mesh.Mesh, error) {
+	if res < 8 || res > 160 {
+		return nil, fmt.Errorf("build: volumetric boolean resolution %d must be in 8..160", res)
 	}
-	var lo, hi mesh.Vec3
+	if len(operands) < 2 {
+		return nil, errors.New("build: volumetric boolean requires at least 2 operands")
+	}
+	type opData struct {
+		bvh    *geom.BVH
+		lo, hi mesh.Vec3
+	}
+	ops := make([]opData, len(operands))
+	for i, m := range operands {
+		if m == nil || len(m.Tris) == 0 {
+			return nil, fmt.Errorf("build: boolean operand %d is empty", i)
+		}
+		loI, hiI, okI := m.Bounds()
+		if !okI {
+			return nil, fmt.Errorf("build: boolean operand %d has empty bounds", i)
+		}
+		ops[i] = opData{
+			bvh: geom.NewBVH(meshToGeomTris(m)),
+			lo:  loI,
+			hi:  hiI,
+		}
+	}
+
+	lo, hi := ops[0].lo, ops[0].hi
 	switch op {
 	case BoolUnion:
-		for a := 0; a < 3; a++ {
-			lo[a] = min(loA[a], loB[a])
-			hi[a] = max(hiA[a], hiB[a])
+		for i := 1; i < len(ops); i++ {
+			for a := 0; a < 3; a++ {
+				lo[a] = min(lo[a], ops[i].lo[a])
+				hi[a] = max(hi[a], ops[i].hi[a])
+			}
 		}
 	case BoolSubtract:
-		lo, hi = loA, hiA
+		// Result lies strictly inside operands[0].
 	case BoolIntersect:
-		for a := 0; a < 3; a++ {
-			lo[a] = max(loA[a], loB[a])
-			hi[a] = min(hiA[a], hiB[a])
-			if lo[a] >= hi[a] {
-				return nil, errors.New("build: boolean intersect operands do not overlap")
+		for i := 1; i < len(ops); i++ {
+			for a := 0; a < 3; a++ {
+				lo[a] = max(lo[a], ops[i].lo[a])
+				hi[a] = min(hi[a], ops[i].hi[a])
+				if lo[a] >= hi[a] {
+					return nil, errors.New("build: boolean intersect operands do not overlap")
+				}
 			}
 		}
+	default:
+		return nil, fmt.Errorf("build: unknown boolean op %d", op)
 	}
 
-	evalA := func(p mesh.Vec3) float64 {
-		d := bvhA.PointDistance(p)
-		if p[0] >= loA[0] && p[0] <= hiA[0] && p[1] >= loA[1] && p[1] <= hiA[1] && p[2] >= loA[2] && p[2] <= hiA[2] {
-			if pointInsideMesh(p, trisA) {
-				return -d
-			}
-		}
-		return d
-	}
-	evalB := func(p mesh.Vec3) float64 {
-		d := bvhB.PointDistance(p)
-		if p[0] >= loB[0] && p[0] <= hiB[0] && p[1] >= loB[1] && p[1] <= hiB[1] && p[2] >= loB[2] && p[2] <= hiB[2] {
-			if pointInsideMesh(p, trisB) {
-				return -d
-			}
+	evalOne := func(od opData, p mesh.Vec3) float64 {
+		d := od.bvh.PointDistance(p)
+		if od.bvh.PointInside(p) {
+			return -d
 		}
 		return d
 	}
 
 	evalOp := func(p mesh.Vec3) float64 {
-		da, db := evalA(p), evalB(p)
-		switch op {
-		case BoolUnion:
-			return min(da, db)
-		case BoolSubtract:
-			return max(da, -db)
-		case BoolIntersect:
-			return max(da, db)
+		d := evalOne(ops[0], p)
+		for i := 1; i < len(ops); i++ {
+			di := evalOne(ops[i], p)
+			switch op {
+			case BoolUnion:
+				if di < d {
+					d = di
+				}
+			case BoolSubtract:
+				if -di > d {
+					d = -di
+				}
+			case BoolIntersect:
+				if di > d {
+					d = di
+				}
+			}
 		}
-		return da
+		return d
 	}
-	return extractSurfaceNets(evalOp, lo, hi, res, mesh.Vec3{})
+	out, err := extractSurfaceNetsCancel(evalOp, lo, hi, res, mesh.Vec3{}, cancel)
+	if err != nil {
+		return nil, err
+	}
+	rep := mesh.AnalyzeManufacturability(out)
+	if !rep.ValidSolid {
+		return nil, fmt.Errorf("build: volumetric boolean produced invalid solid (watertight=%v boundary=%d non_manifold=%d reversed=%d self_intersect=%d); increase resolution",
+			rep.Watertight, rep.BoundaryEdges, rep.NonManifoldEdges, rep.ReversedShells, rep.SelfIntersectingPairs)
+	}
+	return out, nil
 }

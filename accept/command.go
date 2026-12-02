@@ -337,6 +337,132 @@ func stagedFiles(f *ast.File) map[string][]stagedLevel {
 	return plan
 }
 
+// MakeProduct constructs an acceptance Product from a compiled or decoded GLB
+// with consistent level-0 measured lod_error decoding (matching standalone CLI
+// acceptance) and declared higher-LOD max_error propagation.
+func MakeProduct(file string, doc *gltf.Document, level int, declaredMaxError float64) Product {
+	p := Product{File: file, Doc: doc}
+	if level == 0 {
+		if e, ok := recordedLODError(doc); ok {
+			p.LODError = e
+		} else {
+			p.LODErrorUnknown = true
+		}
+		return p
+	}
+	if declaredMaxError > 0 {
+		p.LODError = declaredMaxError
+		return p
+	}
+	if e, ok := recordedLODError(doc); ok {
+		p.LODError = e
+	} else {
+		p.LODErrorUnknown = true
+	}
+	return p
+}
+
+// EvaluateGLBBytes evaluates an `.accept.gw` contract file directly against
+// in-memory GLB bytes without spawning subprocesses or writing temporary files.
+// Aggregates EVERY accept block's Levels and Totals into one Report.
+func EvaluateGLBBytes(acceptPath string, glb []byte, outName string, lod int) (*Report, int, error) {
+	doc, err := gltf.Decode(glb)
+	if err != nil {
+		return nil, ExitUsage, fmt.Errorf("decode glb: %w", err)
+	}
+	p := MakeProduct(outName+".glb", doc, lod, 0)
+	return EvaluateGLBSet(acceptPath, Inputs{Key{outName, lod}: p}, outName)
+}
+
+// EvaluateGLBSet evaluates ALL accept blocks in acceptPath against a full map
+// of compiled outputs and LODs (supporting `outputs = all` honestly), combining
+// every block's Levels and Totals into one authoritative Report.
+func EvaluateGLBSet(acceptPath string, supplied Inputs, defaultOut string) (*Report, int, error) {
+	accText, err := os.ReadFile(acceptPath)
+	if err != nil {
+		return nil, ExitUsage, err
+	}
+	return EvaluateGLBSetWithText(acceptPath, accText, supplied, defaultOut)
+}
+
+// EvaluateGLBSetWithText evaluates the exact contract bytes accText (located at
+// acceptPath for relative data/reference resolution) against supplied outputs.
+func EvaluateGLBSetWithText(acceptPath string, accText []byte, supplied Inputs, defaultOut string) (*Report, int, error) {
+	var proj *ast.Project
+	if p, perr := ast.OpenProject(acceptPath, ""); perr == nil {
+		proj = p
+	}
+	accAST, accDiags := ast.LowerWith(lang.Parse(accText), ast.Options{Project: proj})
+	if accAST == nil || accAST.Broken || diag.HasErrors(accDiags) {
+		return nil, ExitUsage, fmt.Errorf("accept parse/lower failed for %s", acceptPath)
+	}
+	data, dataDiags := LoadData(accAST)
+	if len(dataDiags) == 0 {
+		for _, acc := range accAST.Accepts {
+			dataDiags = append(dataDiags, data.Check(acc)...)
+		}
+	}
+	if diag.HasErrors(dataDiags) {
+		return nil, ExitUsage, fmt.Errorf("accept data load failed for %s", acceptPath)
+	}
+	if len(accAST.Accepts) == 0 {
+		return nil, ExitUsage, fmt.Errorf("%s has no accept block", acceptPath)
+	}
+	refRoot, err := os.OpenRoot(filepath.Dir(acceptPath))
+	if err != nil {
+		return nil, ExitUsage, err
+	}
+	defer refRoot.Close()
+	refs := &outlineRefs{fs: refRoot.FS(), loaded: make(map[string]outlineInput)}
+
+	// Reject ambiguous unnamed standalone input whenever the contract declares
+	// multiple accept blocks or explicitly requests multiple outputs.
+	_, hasUnnamed := supplied[Key{"", 0}]
+	if hasUnnamed && len(supplied) == 1 && defaultOut == "" {
+		if len(accAST.Accepts) > 1 {
+			return nil, ExitUsage, fmt.Errorf("ambiguous unnamed standalone GLB for %s (%d accept blocks require named outputs)", acceptPath, len(accAST.Accepts))
+		}
+		reqNames := selectOutputs(accAST.Accepts[0], nil)
+		wantsAll := false
+		if s := ast.FindSetting(accAST.Accepts[0].Settings, "outputs"); s != nil {
+			if nm, ok := s.Value.(*ast.Name); ok && nm.Name == "all" {
+				wantsAll = true
+			}
+		}
+		if len(reqNames) > 1 || wantsAll {
+			return nil, ExitUsage, fmt.Errorf("ambiguous unnamed standalone GLB for %s (contract requires explicit named outputs)", acceptPath)
+		}
+	}
+
+	var combined *Report
+	exit := ExitPass
+	for _, acc := range accAST.Accepts {
+		inputs := supplied
+		if p, ok := supplied[Key{"", 0}]; ok && len(supplied) == 1 && defaultOut == "" {
+			name := "main"
+			if names := selectOutputs(acc, nil); len(names) > 0 {
+				name = names[0]
+			}
+			p.File = name + ".glb"
+			inputs = Inputs{Key{name, 0}: p}
+		}
+		rep, _ := runWithReferences(acc, inputs, data, refs)
+		if combined == nil {
+			combined = rep
+		} else {
+			combined.Levels = append(combined.Levels, rep.Levels...)
+			combined.tally()
+		}
+		switch c := rep.ExitCode(); {
+		case c == ExitFail:
+			exit = ExitFail
+		case c == ExitUnavailable && exit == ExitPass:
+			exit = ExitUnavailable
+		}
+	}
+	return combined, exit, nil
+}
+
 // loadStandaloneInput decodes one GLB directly without a .gw source file.
 func loadStandaloneInput(acc *ast.Accept, glbPath, outName string, lod int, lod0 *float64) Inputs {
 	inputs := Inputs{}

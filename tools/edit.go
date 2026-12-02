@@ -177,8 +177,11 @@ func Edit(args []string, stdout, stderr io.Writer) int {
 
 	written := false
 	if p.has("write") && !p.has("dry-run") && (!hasErr || p.has("force")) && changed {
-		if err := os.WriteFile(filePath, updated, 0o644); err != nil {
+		if _, err := WriteFileChecked(filePath, SHA256Hex(src), updated); err != nil {
 			fmt.Fprintf(stderr, "greenware edit: %v\n", err)
+			if _, isConf := IsConflict(err); isConf {
+				return ExitFindings
+			}
 			return ExitUsage
 		}
 		written = true
@@ -431,7 +434,7 @@ func findNamedChildren(body *lang.Node, target string) []*lang.Node {
 				kind = k.Text()
 			}
 			nm := ch.Field("name")
-			if matchesDeclName(nm, target) || (nm == nil && kind == target) || kind == target {
+			if matchesDeclName(nm, target) || (nm == nil && kind == target) {
 				out = append(out, ch.Field("body"))
 				continue
 			}

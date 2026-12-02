@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -110,6 +111,11 @@ type elab struct {
 	// printHook, when set, sees every mesh that reaches a node: in the frame
 	// of the node, after the placement. Only BuildPrint sets it.
 	printHook func(c wctx, mat string, m *mesh.Mesh)
+
+	// Optional content-addressed shape mesh cache & cancellation context (P1.3).
+	cache     *MeshCache
+	ctx       context.Context
+	pinDigest string
 }
 
 func (e *elab) report(code string, sp diag.Span, format string, args ...any) {

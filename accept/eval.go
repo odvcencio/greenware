@@ -541,6 +541,9 @@ func (ev *evaluator) call(c *ast.Call) (val, *evalErr) {
 	if v, handled, err := ev.rigCall(c); handled {
 		return v, err
 	}
+	if v, handled, err := ev.cadCall(c); handled {
+		return v, err
+	}
 	switch c.Func {
 	case "node", "socket":
 		args, err := bind(c, "name")
@@ -786,6 +789,10 @@ func (ev *evaluator) call(c *ast.Call) (val, *evalErr) {
 			ev.record(name, fmt.Sprintf("%.6f m^2", v), &v)
 			return uval(units.Num(v)), nil
 		default:
+			if !rep.EdgeClosed || rep.ReversedShells > 0 {
+				return val{}, refuse("%s requires a closed, outward-oriented solid (boundary_edges=%d, reversed_shells=%d)",
+					name, rep.BoundaryEdges, rep.ReversedShells)
+			}
 			v := rep.SignedVolumeM3
 			ev.record(name, fmt.Sprintf("%.6f m^3", v), &v)
 			return uval(units.Num(v)), nil

@@ -47,58 +47,150 @@ func OpenUniformKnots(nPts, degree int) []float64 {
 	return knots
 }
 
-// coxDeBoor evaluates B-spline basis function N_{i,p}(u) deterministically.
-func coxDeBoor(i, p int, u float64, knots []float64) float64 {
+// findKnotSpan implements Piegl & Tiller Algorithm A2.1 (binary search) to find
+// span index i such that knots[i] <= u < knots[i+1] (clamping u == knots[n] to n-1).
+func findKnotSpan(n, p int, u float64, knots []float64) int {
+	if u >= knots[n] {
+		return n - 1
+	}
+	if u <= knots[p] {
+		return p
+	}
+	lo, hi := p, n
+	mid := (lo + hi) / 2
+	for u < knots[mid] || u >= knots[mid+1] {
+		if u < knots[mid] {
+			hi = mid
+		} else {
+			lo = mid
+		}
+		mid = (lo + hi) / 2
+		if hi-lo <= 1 {
+			break
+		}
+	}
+	return mid
+}
+
+// basisFuns implements Piegl & Tiller Algorithm A2.2 in O(p^2) iterative time,
+// returning the p+1 non-zero basis functions N_{span-p+j, p}(u) for j=0..p.
+func basisFuns(span, p int, u float64, knots []float64) []float64 {
+	N := make([]float64, p+1)
+	left := make([]float64, p+1)
+	right := make([]float64, p+1)
+	N[0] = 1.0
+	for j := 1; j <= p; j++ {
+		left[j] = u - knots[span+1-j]
+		right[j] = knots[span+j] - u
+		saved := 0.0
+		for r := 0; r < j; r++ {
+			denom := right[r+1] + left[j-r]
+			var temp float64
+			if denom != 0 {
+				temp = N[r] / denom
+			}
+			N[r] = saved + float64(right[r+1]*temp)
+			saved = float64(left[j-r] * temp)
+		}
+		N[j] = saved
+	}
+	return N
+}
+
+// dersBasisFuns1 implements Piegl & Tiller Algorithm A2.3 for order k=1 in
+// iterative O(p^2) time, returning the p+1 non-zero basis values N and first
+// derivatives dN at span for indices (span-p)..span.
+func dersBasisFuns1(span, p int, u float64, knots []float64) ([]float64, []float64) {
+	ndu := make([][]float64, p+1)
+	for i := range ndu {
+		ndu[i] = make([]float64, p+1)
+	}
+	left := make([]float64, p+1)
+	right := make([]float64, p+1)
+	ndu[0][0] = 1.0
+	for j := 1; j <= p; j++ {
+		left[j] = u - knots[span+1-j]
+		right[j] = knots[span+j] - u
+		saved := 0.0
+		for r := 0; r < j; r++ {
+			ndu[j][r] = right[r+1] + left[j-r]
+			var temp float64
+			if ndu[j][r] != 0 {
+				temp = ndu[r][j-1] / ndu[j][r]
+			}
+			ndu[r][j] = saved + float64(right[r+1]*temp)
+			saved = float64(left[j-r] * temp)
+		}
+		ndu[j][j] = saved
+	}
+	vals := make([]float64, p+1)
+	ders := make([]float64, p+1)
+	for j := 0; j <= p; j++ {
+		vals[j] = ndu[j][p]
+	}
 	if p == 0 {
-		lo, hi := knots[i], knots[i+1]
-		if u >= lo && u < hi {
-			return 1
+		return vals, ders
+	}
+	fp := float64(p)
+	for r := 0; r <= p; r++ {
+		var d float64
+		if r >= 1 {
+			den := ndu[p][r-1]
+			if den != 0 {
+				d += float64(fp * (ndu[r-1][p-1] / den))
+			}
 		}
-		// Include right endpoint of the full clamped domain.
-		last := knots[len(knots)-1]
-		if u == last && hi == last && lo < hi {
-			return 1
+		if r <= p-1 {
+			den := ndu[p][r]
+			if den != 0 {
+				d -= float64(fp * (ndu[r][p-1] / den))
+			}
 		}
-		return 0
+		ders[r] = d
 	}
-	var out float64
-	d1 := knots[i+p] - knots[i]
-	if d1 > 0 {
-		out += float64(((u - knots[i]) / d1) * coxDeBoor(i, p-1, u, knots))
+	return vals, ders
+}
+
+const maxNURBSDegree = 16
+
+func validateKnots(knots []float64, nPts, deg int) error {
+	if len(knots) != nPts+deg+1 {
+		return errors.New("build: NURBS knot vector length mismatch")
 	}
-	d2 := knots[i+p+1] - knots[i+1]
-	if d2 > 0 {
-		out += float64(((knots[i+p+1] - u) / d2) * coxDeBoor(i+1, p-1, u, knots))
+	for i, k := range knots {
+		if math.IsNaN(k) || math.IsInf(k, 0) {
+			return errors.New("build: NURBS knot must be finite")
+		}
+		if i > 0 && k < knots[i-1] {
+			return errors.New("build: NURBS knots must be monotonically non-decreasing")
+		}
 	}
-	return out
+	if !(knots[len(knots)-deg-1] > knots[deg]) {
+		return errors.New("build: NURBS parameter domain must be non-empty")
+	}
+	return nil
 }
 
 // Validate checks a NURBS curve definition.
 func (c NURBSCurve) Validate() error {
-	if c.Degree < 1 {
-		return errors.New("build: NURBS curve degree must be >= 1")
+	if c.Degree < 1 || c.Degree > maxNURBSDegree {
+		return fmt.Errorf("build: NURBS curve degree must be in 1..%d", maxNURBSDegree)
 	}
 	if len(c.Points) < c.Degree+1 {
 		return fmt.Errorf("build: NURBS curve needs at least %d control points", c.Degree+1)
 	}
-	wantKnots := len(c.Points) + c.Degree + 1
-	if len(c.Knots) != wantKnots {
-		return fmt.Errorf("build: NURBS curve expects %d knots, got %d", wantKnots, len(c.Knots))
-	}
-	for i := 1; i < len(c.Knots); i++ {
-		if c.Knots[i] < c.Knots[i-1] {
-			return errors.New("build: NURBS curve knots must be non-decreasing")
-		}
+	if err := validateKnots(c.Knots, len(c.Points), c.Degree); err != nil {
+		return err
 	}
 	for _, pt := range c.Points {
-		if !(pt.Weight > 0) || math.IsNaN(pt.Weight) {
+		if !(pt.Weight > 0) || math.IsNaN(pt.Weight) || math.IsInf(pt.Weight, 0) {
 			return errors.New("build: NURBS control point weights must be positive")
 		}
 	}
 	return nil
 }
 
-// Evaluate computes the point on the NURBS curve at parameter u.
+// Evaluate computes the point on the NURBS curve at parameter u in O(p^2) time.
 func (c NURBSCurve) Evaluate(u float64) mesh.Vec3 {
 	uMin := c.Knots[c.Degree]
 	uMax := c.Knots[len(c.Knots)-c.Degree-1]
@@ -108,12 +200,15 @@ func (c NURBSCurve) Evaluate(u float64) mesh.Vec3 {
 	if u > uMax {
 		u = uMax
 	}
+	span := findKnotSpan(len(c.Points), c.Degree, u, c.Knots)
+	N := basisFuns(span, c.Degree, u, c.Knots)
 	var sx, sy, sz, sw float64
-	for i, pt := range c.Points {
-		b := coxDeBoor(i, c.Degree, u, c.Knots)
+	for j := 0; j <= c.Degree; j++ {
+		b := N[j]
 		if b == 0 {
 			continue
 		}
+		pt := c.Points[span-c.Degree+j]
 		w := float64(b * pt.Weight)
 		sx += float64(pt.Pos[0] * w)
 		sy += float64(pt.Pos[1] * w)
@@ -162,11 +257,13 @@ type NURBSSurfaceParams struct {
 	SegU      int
 	SegV      int
 	Thickness float64
+	Cancel    func() bool
 }
 
 // NURBSSurface builds a deterministic tensor-product rational NURBS surface
 // (or closed thickened shell when Thickness > 0). Upgraded from Kiln's NURBS
-// surface with exact homogeneous tensor-product weighting and FMA-free math.
+// surface with exact homogeneous tensor-product weighting, iterative O(p^2)
+// basis/derivative evaluation, and FMA-free math.
 func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 	if p.PointsU < 2 || p.PointsV < 2 {
 		return nil, errors.New("build: NURBS surface needs at least 2x2 control points")
@@ -182,8 +279,8 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 	if degV == 0 {
 		degV = min(3, p.PointsV-1)
 	}
-	if degU < 1 || degU >= p.PointsU || degV < 1 || degV >= p.PointsV {
-		return nil, fmt.Errorf("build: invalid NURBS degrees (%d,%d) for grid %dx%d", degU, degV, p.PointsU, p.PointsV)
+	if degU < 1 || degU >= p.PointsU || degV < 1 || degV >= p.PointsV || degU > maxNURBSDegree || degV > maxNURBSDegree {
+		return nil, fmt.Errorf("build: invalid NURBS degrees (%d,%d) for grid %dx%d (max degree %d)", degU, degV, p.PointsU, p.PointsV, maxNURBSDegree)
 	}
 	knotsU := p.KnotsU
 	if len(knotsU) == 0 {
@@ -193,8 +290,11 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 	if len(knotsV) == 0 {
 		knotsV = OpenUniformKnots(p.PointsV, degV)
 	}
-	if len(knotsU) != p.PointsU+degU+1 || len(knotsV) != p.PointsV+degV+1 {
-		return nil, errors.New("build: NURBS knot vector length mismatch")
+	if err := validateKnots(knotsU, p.PointsU, degU); err != nil {
+		return nil, err
+	}
+	if err := validateKnots(knotsV, p.PointsV, degV); err != nil {
+		return nil, err
 	}
 	pts := make([]NURBSPoint, len(p.Points))
 	for i, cp := range p.Points {
@@ -202,8 +302,8 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 		if w == 0 {
 			w = 1
 		}
-		if !(w > 0) || math.IsNaN(w) {
-			return nil, errors.New("build: NURBS control point weights must be positive")
+		if !(w > 0) || math.IsNaN(w) || math.IsInf(w, 0) {
+			return nil, errors.New("build: NURBS control point weights must be finite and positive")
 		}
 		pts[i] = NURBSPoint{Pos: cp.Pos, Weight: w}
 	}
@@ -215,89 +315,131 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 	if segV <= 0 {
 		segV = 16
 	}
+	const maxGridVerts = 1000000
+	const maxBasisEntries = 2000000
+	if segU > maxGridVerts-1 || segV > maxGridVerts-1 {
+		return nil, fmt.Errorf("build: NURBS segments %dx%d exceed safety limit", segU, segV)
+	}
+	cols := segU + 1
+	rows := segV + 1
+	if cols > maxGridVerts/rows {
+		return nil, fmt.Errorf("build: NURBS grid %dx%d exceeds safety vertex limit", cols, rows)
+	}
+	if p.PointsU > maxBasisEntries/cols || p.PointsV > maxBasisEntries/rows ||
+		cols*p.PointsU+rows*p.PointsV > maxBasisEntries {
+		return nil, fmt.Errorf("build: NURBS basis tables (%dx%d + %dx%d) exceed safety memory limit", cols, p.PointsU, rows, p.PointsV)
+	}
 
 	uMin, uMax := knotsU[degU], knotsU[len(knotsU)-degU-1]
 	vMin, vMax := knotsV[degV], knotsV[len(knotsV)-degV-1]
 
-	// Exact rational tensor-product evaluation:
-	// S(u,v) = sum_{i,j} N_i(u) * N_j(v) * w_{i,j} * P_{i,j} / sum_{i,j} N_i(u) * N_j(v) * w_{i,j}.
-	eval := func(u, v float64) mesh.Vec3 {
-		if u < uMin {
-			u = uMin
+	// Exact analytical rational tensor-product evaluation returning S(u,v) and
+	// exact partial derivatives S_u, S_v via the quotient rule:
+	// S_u = (A_u * W - A * W_u) / W^2, S_v = (A_v * W - A * W_v) / W^2.
+	// Precompute U and V basis & derivative tables via iterative O(p^2) Algorithm A2.3!
+	buTab := make([][]float64, cols)
+	duTab := make([][]float64, cols)
+	for i := 0; i < cols; i++ {
+		if p.Cancel != nil && p.Cancel() {
+			return nil, errors.New("build: NURBS evaluation cancelled")
 		}
-		if u > uMax {
-			u = uMax
-		}
-		if v < vMin {
-			v = vMin
-		}
-		if v > vMax {
-			v = vMax
-		}
+		tu := float64(i) / float64(segU)
+		u := uMin + float64(tu*(uMax-uMin))
+		span := findKnotSpan(p.PointsU, degU, u, knotsU)
+		nv, dv := dersBasisFuns1(span, degU, u, knotsU)
 		bu := make([]float64, p.PointsU)
-		for i := 0; i < p.PointsU; i++ {
-			bu[i] = coxDeBoor(i, degU, u, knotsU)
+		du := make([]float64, p.PointsU)
+		for k := 0; k <= degU; k++ {
+			idx := span - degU + k
+			bu[idx] = nv[k]
+			du[idx] = dv[k]
 		}
+		buTab[i], duTab[i] = bu, du
+	}
+	bvTab := make([][]float64, rows)
+	dvTab := make([][]float64, rows)
+	for j := 0; j < rows; j++ {
+		if p.Cancel != nil && p.Cancel() {
+			return nil, errors.New("build: NURBS evaluation cancelled")
+		}
+		tv := float64(j) / float64(segV)
+		v := vMin + float64(tv*(vMax-vMin))
+		span := findKnotSpan(p.PointsV, degV, v, knotsV)
+		nv, dv := dersBasisFuns1(span, degV, v, knotsV)
 		bv := make([]float64, p.PointsV)
-		for j := 0; j < p.PointsV; j++ {
-			bv[j] = coxDeBoor(j, degV, v, knotsV)
+		dvv := make([]float64, p.PointsV)
+		for k := 0; k <= degV; k++ {
+			idx := span - degV + k
+			bv[idx] = nv[k]
+			dvv[idx] = dv[k]
 		}
-		var sx, sy, sz, sw float64
-		for j := 0; j < p.PointsV; j++ {
-			if bv[j] == 0 {
-				continue
-			}
-			for i := 0; i < p.PointsU; i++ {
-				if bu[i] == 0 {
-					continue
-				}
-				cp := pts[j*p.PointsU+i]
-				w := float64(float64(bu[i]*bv[j]) * cp.Weight)
-				sx += float64(cp.Pos[0] * w)
-				sy += float64(cp.Pos[1] * w)
-				sz += float64(cp.Pos[2] * w)
-				sw += w
-			}
-		}
-		if sw == 0 {
-			return mesh.Vec3{}
-		}
-		return mesh.Vec3{sx / sw, sy / sw, sz / sw}
+		bvTab[j], dvTab[j] = bv, dvv
 	}
 
-	cols := segU + 1
-	rows := segV + 1
 	gridPos := make([]mesh.Vec3, cols*rows)
 	gridNrm := make([]mesh.Vec3, cols*rows)
 	gridUV := make([]mesh.Vec2, cols*rows)
 
-	epsU := float64(1e-5 * (uMax - uMin))
-	epsV := float64(1e-5 * (vMax - vMin))
-	if epsU <= 0 {
-		epsU = 1e-5
-	}
-	if epsV <= 0 {
-		epsV = 1e-5
-	}
-
 	for j := 0; j < rows; j++ {
+		if p.Cancel != nil && p.Cancel() {
+			return nil, errors.New("build: NURBS evaluation cancelled")
+		}
 		tv := float64(j) / float64(segV)
-		v := vMin + float64(tv*(vMax-vMin))
+		bv, dv := bvTab[j], dvTab[j]
 		for i := 0; i < cols; i++ {
 			tu := float64(i) / float64(segU)
-			u := uMin + float64(tu*(uMax-uMin))
-			pt := eval(u, v)
-			// Central/one-sided finite difference tangents for accurate smooth normal.
-			u0, u1 := max(uMin, u-epsU), min(uMax, u+epsU)
-			v0, v1 := max(vMin, v-epsV), min(vMax, v+epsV)
-			du := mesh.Sub(eval(u1, v), eval(u0, v))
-			dv := mesh.Sub(eval(u, v1), eval(u, v0))
-			n := mesh.Cross(du, dv)
-			nl := det.Sqrt(float64(n[0]*n[0]) + float64(n[1]*n[1]) + float64(n[2]*n[2]))
-			if nl > 1e-14 {
-				n = mesh.Vec3{n[0] / nl, n[1] / nl, n[2] / nl}
-			} else {
-				n = mesh.Vec3{0, 1, 0}
+			bu, du := buTab[i], duTab[i]
+			var ax, ay, az, sw float64
+			var aux, auy, auz, swu float64
+			var avx, avy, avz, swv float64
+			for jj := 0; jj < p.PointsV; jj++ {
+				bvj, dvj := bv[jj], dv[jj]
+				if bvj == 0 && dvj == 0 {
+					continue
+				}
+				for ii := 0; ii < p.PointsU; ii++ {
+					bui, dui := bu[ii], du[ii]
+					if bui == 0 && dui == 0 {
+						continue
+					}
+					cp := pts[jj*p.PointsU+ii]
+					w0 := float64(float64(bui*bvj) * cp.Weight)
+					wu := float64(float64(dui*bvj) * cp.Weight)
+					wv := float64(float64(bui*dvj) * cp.Weight)
+					ax += float64(cp.Pos[0] * w0)
+					ay += float64(cp.Pos[1] * w0)
+					az += float64(cp.Pos[2] * w0)
+					sw += w0
+					aux += float64(cp.Pos[0] * wu)
+					auy += float64(cp.Pos[1] * wu)
+					auz += float64(cp.Pos[2] * wu)
+					swu += wu
+					avx += float64(cp.Pos[0] * wv)
+					avy += float64(cp.Pos[1] * wv)
+					avz += float64(cp.Pos[2] * wv)
+					swv += wv
+				}
+			}
+			if sw <= 1e-30 {
+				return nil, errors.New("build: NURBS rational denominator vanished")
+			}
+			pt := mesh.Vec3{ax / sw, ay / sw, az / sw}
+			// Exact rational partial derivatives: dS/du = (A_u - S*W_u)/W, dS/dv = (A_v - S*W_v)/W.
+			su := mesh.Vec3{(aux - float64(pt[0]*swu)) / sw, (auy - float64(pt[1]*swu)) / sw, (auz - float64(pt[2]*swu)) / sw}
+			sv := mesh.Vec3{(avx - float64(pt[0]*swv)) / sw, (avy - float64(pt[1]*swv)) / sw, (avz - float64(pt[2]*swv)) / sw}
+			// Normalize tangents independently before cross product so tiny
+			// millimetre-scale patches never underflow a fixed cross-product threshold!
+			suLen := det.Sqrt(float64(su[0]*su[0]) + float64(su[1]*su[1]) + float64(su[2]*su[2]))
+			svLen := det.Sqrt(float64(sv[0]*sv[0]) + float64(sv[1]*sv[1]) + float64(sv[2]*sv[2]))
+			n := mesh.Vec3{0, 1, 0}
+			if suLen > 1e-18 && svLen > 1e-18 {
+				usu := mesh.Vec3{su[0] / suLen, su[1] / suLen, su[2] / suLen}
+				usv := mesh.Vec3{sv[0] / svLen, sv[1] / svLen, sv[2] / svLen}
+				cn := mesh.Cross(usu, usv)
+				nl := det.Sqrt(float64(cn[0]*cn[0]) + float64(cn[1]*cn[1]) + float64(cn[2]*cn[2]))
+				if nl > 1e-12 {
+					n = mesh.Vec3{cn[0] / nl, cn[1] / nl, cn[2] / nl}
+				}
 			}
 			idx := j*cols + i
 			gridPos[idx] = mesh.Add(pt, p.Centre)

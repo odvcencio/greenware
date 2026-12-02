@@ -73,6 +73,9 @@ type OutputProduct struct {
 	Name      string
 	FirSHA256 string // the meaning hash written into every file of the output
 	Files     []*File
+	// Resolved holds the resolved output tree evaluated during BuildWith so
+	// interactive callers (e.g. Kiln Studio) do not have to run resolve twice.
+	Resolved *resolve.Resolved
 }
 
 // Product is the result of Build.
@@ -256,12 +259,17 @@ func BuildWith(file *ast.File, outputName string, opts Options) (*Product, *Rece
 
 	files := map[string]string{} // output file name -> output name; lookup only
 	for _, ro := range resolved {
+		if opts.Context != nil && opts.Context.Err() != nil {
+			all = append(all, diag.New(diag.CodeUnsupported, diag.Span{}, "build cancelled: %v", opts.Context.Err()))
+			break
+		}
 		name := ro.name
-		op, ds, notes := buildOutputWith(file, ro.r, name, opts.Policy)
+		op, ds, notes := buildOutputWithOpts(file, ro.r, name, opts, p.InputSHA256)
 		all = append(all, ds...)
 		if op == nil || diag.HasErrors(ds) {
 			continue
 		}
+		op.Resolved = ro.r
 		var ref *Refusal
 		if isRigged(ro.r) {
 			ref = athleteClassBoundFiles(op)
@@ -412,7 +420,20 @@ func buildOutput(file *ast.File, r *resolve.Resolved, oname string) (*OutputProd
 }
 
 func buildOutputWith(file *ast.File, r *resolve.Resolved, oname string, pol Policy) (*OutputProduct, []diag.Diagnostic, []string) {
-	e := &elab{file: file, r: r, defs: map[string]*resolve.Node{}, policy: pol, oname: oname}
+	return buildOutputWithOpts(file, r, oname, Options{Policy: pol}, "")
+}
+
+func buildOutputWithOpts(file *ast.File, r *resolve.Resolved, oname string, opts Options, pinDigest string) (*OutputProduct, []diag.Diagnostic, []string) {
+	e := &elab{
+		file:      file,
+		r:         r,
+		defs:      map[string]*resolve.Node{},
+		policy:    opts.Policy,
+		oname:     oname,
+		cache:     opts.Cache,
+		ctx:       opts.Context,
+		pinDigest: pinDigest,
+	}
 	var notes []string
 	var out resolve.Output
 	for _, o := range r.Outputs {
@@ -713,6 +734,9 @@ func canon(n *resolve.Node, only map[string]bool) *resolve.Node {
 	}
 	for _, ch := range n.Children {
 		c.Children = append(c.Children, canon(ch, only))
+	}
+	for _, cp := range n.Copies {
+		c.Copies = append(c.Copies, canonAll(cp, only))
 	}
 	for _, ch := range n.Else {
 		c.Else = append(c.Else, canon(ch, only))

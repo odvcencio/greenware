@@ -61,21 +61,33 @@ type SDFNode struct {
 type SDFParams struct {
 	Root       SDFNode
 	Centre     mesh.Vec3
-	Resolution int        // voxel cells along the longest axis (8..128, default 32)
-	BoundsMin  *mesh.Vec3 // optional explicit domain min; auto-derived when nil
-	BoundsMax  *mesh.Vec3 // optional explicit domain max; auto-derived when nil
+	Resolution int         // voxel cells along the longest axis (8..128, default 32)
+	BoundsMin  *mesh.Vec3  // optional explicit domain min; auto-derived when nil
+	BoundsMax  *mesh.Vec3  // optional explicit domain max; auto-derived when nil
+	Cancel     func() bool // optional cancellation hook checked per Z-slice
 }
 
 // Eval evaluates the signed distance at world point p deterministically.
 func (n *SDFNode) Eval(p mesh.Vec3) float64 {
+	// Transform p into node's local frame when Centre or Axis is set.
+	// This applies uniformly to both combinators (nested sdf blocks with `at`)
+	// and primitives.
+	q := p
+	if n.Centre != (mesh.Vec3{}) {
+		q = mesh.Sub(q, n.Centre)
+	}
+	if n.Axis != AxisY {
+		q = invAxisFrame(n.Axis, q)
+	}
+
 	switch n.Kind {
 	case SDFUnion:
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		d := n.Children[0].Eval(p)
+		d := n.Children[0].Eval(q)
 		for i := 1; i < len(n.Children); i++ {
-			v := n.Children[i].Eval(p)
+			v := n.Children[i].Eval(q)
 			if v < d {
 				d = v
 			}
@@ -86,9 +98,9 @@ func (n *SDFNode) Eval(p mesh.Vec3) float64 {
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		d := n.Children[0].Eval(p)
+		d := n.Children[0].Eval(q)
 		for i := 1; i < len(n.Children); i++ {
-			v := -n.Children[i].Eval(p)
+			v := -n.Children[i].Eval(q)
 			if v > d {
 				d = v
 			}
@@ -99,9 +111,9 @@ func (n *SDFNode) Eval(p mesh.Vec3) float64 {
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		d := n.Children[0].Eval(p)
+		d := n.Children[0].Eval(q)
 		for i := 1; i < len(n.Children); i++ {
-			v := n.Children[i].Eval(p)
+			v := n.Children[i].Eval(q)
 			if v > d {
 				d = v
 			}
@@ -112,9 +124,9 @@ func (n *SDFNode) Eval(p mesh.Vec3) float64 {
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		d := n.Children[0].Eval(p)
+		d := n.Children[0].Eval(q)
 		for i := 1; i < len(n.Children); i++ {
-			d = sminPoly(d, n.Children[i].Eval(p), n.Smooth)
+			d = sminPoly(d, n.Children[i].Eval(q), n.Smooth)
 		}
 		return d
 
@@ -122,9 +134,9 @@ func (n *SDFNode) Eval(p mesh.Vec3) float64 {
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		d := n.Children[0].Eval(p)
+		d := n.Children[0].Eval(q)
 		for i := 1; i < len(n.Children); i++ {
-			d = smaxPoly(d, -n.Children[i].Eval(p), n.Smooth)
+			d = smaxPoly(d, -n.Children[i].Eval(q), n.Smooth)
 		}
 		return d
 
@@ -132,9 +144,9 @@ func (n *SDFNode) Eval(p mesh.Vec3) float64 {
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		d := n.Children[0].Eval(p)
+		d := n.Children[0].Eval(q)
 		for i := 1; i < len(n.Children); i++ {
-			d = smaxPoly(d, n.Children[i].Eval(p), n.Smooth)
+			d = smaxPoly(d, n.Children[i].Eval(q), n.Smooth)
 		}
 		return d
 
@@ -142,18 +154,14 @@ func (n *SDFNode) Eval(p mesh.Vec3) float64 {
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		return math.Abs(n.Children[0].Eval(p)) - n.Thickness/2.0
+		return math.Abs(n.Children[0].Eval(q)) - n.Thickness/2.0
 
 	case SDFRound:
 		if len(n.Children) == 0 {
 			return 1e9
 		}
-		return n.Children[0].Eval(p) - n.Round
+		return n.Children[0].Eval(q) - n.Round
 	}
-
-	// Transform p into primitive's local +Y frame: q = frame^T * (p - Centre).
-	rel := mesh.Sub(p, n.Centre)
-	q := invAxisFrame(n.Axis, rel)
 
 	switch n.Kind {
 	case SDFSphere:
@@ -297,15 +305,116 @@ func smaxPoly(a, b, k float64) float64 {
 	return -sminPoly(-a, -b, k)
 }
 
+// Validate checks arity and geometric parameter constraints across an SDF tree.
+func (n *SDFNode) Validate() error {
+	switch n.Kind {
+	case SDFUnion, SDFSubtract, SDFIntersect, SDFSmoothUnion, SDFSmoothSubtract, SDFSmoothIntersect:
+		if len(n.Children) == 0 {
+			return errors.New("build: SDF combinator requires at least one child")
+		}
+		if (n.Kind == SDFSmoothUnion || n.Kind == SDFSmoothSubtract || n.Kind == SDFSmoothIntersect) && n.Smooth < 0 {
+			return fmt.Errorf("build: SDF smooth radius %g must be non-negative", n.Smooth)
+		}
+		for i := range n.Children {
+			if err := n.Children[i].Validate(); err != nil {
+				return err
+			}
+		}
+		return nil
+	case SDFShell:
+		if len(n.Children) != 1 {
+			return fmt.Errorf("build: SDF shell requires exactly 1 child, got %d", len(n.Children))
+		}
+		if !(n.Thickness > 0) {
+			return fmt.Errorf("build: SDF shell thickness %g must be positive", n.Thickness)
+		}
+		return n.Children[0].Validate()
+	case SDFRound:
+		if len(n.Children) != 1 {
+			return fmt.Errorf("build: SDF round requires exactly 1 child, got %d", len(n.Children))
+		}
+		if n.Round < 0 {
+			return fmt.Errorf("build: SDF round radius %g must be non-negative", n.Round)
+		}
+		return n.Children[0].Validate()
+	case SDFSphere:
+		if !(n.Radius > 0) {
+			return fmt.Errorf("build: SDF sphere radius %g must be positive", n.Radius)
+		}
+	case SDFBox:
+		if !(n.Size[0] > 0 && n.Size[1] > 0 && n.Size[2] > 0) {
+			return errors.New("build: SDF box size components must be positive")
+		}
+	case SDFCylinder:
+		if !(n.Radius > 0 && n.Height > 0) {
+			return errors.New("build: SDF cylinder radius and height must be positive")
+		}
+	case SDFCapsule:
+		if !(n.Radius > 0) || !(n.Height >= float64(2*n.Radius)-1e-9) {
+			return fmt.Errorf("build: SDF capsule height %g must be >= 2*radius (%g)", n.Height, float64(2*n.Radius))
+		}
+	case SDFTorus:
+		if !(n.MajorRadius > 0 && n.MinorRadius > 0) {
+			return errors.New("build: SDF torus radii must be positive")
+		}
+	case SDFCone:
+		if !(n.Radius > 0 && n.Height > 0) || n.TopRadius < 0 {
+			return errors.New("build: SDF cone requires positive radius/height and non-negative top_radius")
+		}
+	case SDFEllipsoid:
+		if !(n.Size[0] > 0 && n.Size[1] > 0 && n.Size[2] > 0) {
+			return errors.New("build: SDF ellipsoid radii must be positive")
+		}
+	case SDFPlane:
+		return nil
+	default:
+		return fmt.Errorf("build: unknown SDF node kind %d", n.Kind)
+	}
+	return nil
+}
+
+func transformBounds(lo, hi mesh.Vec3, axis Axis, centre mesh.Vec3) (mesh.Vec3, mesh.Vec3) {
+	if axis == AxisY {
+		return mesh.Add(lo, centre), mesh.Add(hi, centre)
+	}
+	f := axis.frame()
+	var nlo, nhi mesh.Vec3
+	for i := 0; i < 8; i++ {
+		c := mesh.Vec3{
+			selectF(i&1 != 0, hi[0], lo[0]),
+			selectF(i&2 != 0, hi[1], lo[1]),
+			selectF(i&4 != 0, hi[2], lo[2]),
+		}
+		p := mesh.Add(f.MulVec(c), centre)
+		if i == 0 {
+			nlo, nhi = p, p
+		} else {
+			for a := 0; a < 3; a++ {
+				if p[a] < nlo[a] {
+					nlo[a] = p[a]
+				}
+				if p[a] > nhi[a] {
+					nhi[a] = p[a]
+				}
+			}
+		}
+	}
+	return nlo, nhi
+}
+
 // EstimateBounds computes a conservative AABB covering the SDF solid.
 func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 	switch n.Kind {
 	case SDFUnion, SDFSmoothUnion:
+		if len(n.Children) == 0 {
+			return lo, hi, false
+		}
 		pad := max(0, n.Smooth)
 		for i := range n.Children {
 			clo, chi, cok := n.Children[i].EstimateBounds()
+			// Union with any unbounded child (e.g. half-space plane) is unbounded.
 			if !cok {
-				continue
+				return mesh.Vec3{}, mesh.Vec3{}, false
 			}
 			if !ok {
 				lo, hi, ok = clo, chi, true
@@ -322,6 +431,9 @@ func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 				hi[a] += pad
 			}
 		}
+		if ok {
+			lo, hi = transformBounds(lo, hi, n.Axis, n.Centre)
+		}
 		return lo, hi, ok
 
 	case SDFSubtract, SDFSmoothSubtract:
@@ -334,6 +446,9 @@ func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 				lo[a] -= n.Smooth
 				hi[a] += n.Smooth
 			}
+		}
+		if ok {
+			lo, hi = transformBounds(lo, hi, n.Axis, n.Centre)
 		}
 		return lo, hi, ok
 
@@ -356,6 +471,9 @@ func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 				}
 			}
 		}
+		if ok {
+			lo, hi = transformBounds(lo, hi, n.Axis, n.Centre)
+		}
 		return lo, hi, ok
 
 	case SDFShell:
@@ -369,6 +487,7 @@ func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 				lo[a] -= pad
 				hi[a] += pad
 			}
+			lo, hi = transformBounds(lo, hi, n.Axis, n.Centre)
 		}
 		return lo, hi, ok
 
@@ -382,6 +501,7 @@ func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 				lo[a] -= n.Round
 				hi[a] += n.Round
 			}
+			lo, hi = transformBounds(lo, hi, n.Axis, n.Centre)
 		}
 		return lo, hi, ok
 
@@ -419,9 +539,12 @@ func (n *SDFNode) EstimateBounds() (lo, hi mesh.Vec3, ok bool) {
 }
 
 // BuildSDF polygonizes an SDFNode tree into a watertight, manifold *mesh.Mesh
-// using deterministic Surface Nets with exact bisection zero-crossings and
-// central-difference gradient normals.
+// using deterministic cached-edge Hermite + Tikhonov-regularized 3x3 QEF Dual
+// Contouring to preserve sharp CAD features while guaranteeing closure.
 func BuildSDF(p SDFParams) (*mesh.Mesh, error) {
+	if err := p.Root.Validate(); err != nil {
+		return nil, err
+	}
 	res := p.Resolution
 	if res == 0 {
 		res = 32
@@ -445,17 +568,76 @@ func BuildSDF(p SDFParams) (*mesh.Mesh, error) {
 		return nil, errors.New("build: SDF bounds have zero extent")
 	}
 
-	return extractSurfaceNets(func(pt mesh.Vec3) float64 {
+	if p.BoundsMin != nil && p.BoundsMax != nil {
+		// Clip explicitly bounded SDFs cleanly against the bounding box so
+		// half-spaces and clipped solids always yield closed watertight manifolds.
+		mid := mesh.Scale(mesh.Add(lo, hi), 0.5)
+		half := mesh.Scale(mesh.Sub(hi, lo), 0.5)
+		return extractSurfaceNetsCancel(func(pt mesh.Vec3) float64 {
+			d := p.Root.Eval(pt)
+			dx := math.Abs(pt[0]-mid[0]) - half[0]
+			dy := math.Abs(pt[1]-mid[1]) - half[1]
+			dz := math.Abs(pt[2]-mid[2]) - half[2]
+			ox, oy, oz := max(dx, 0), max(dy, 0), max(dz, 0)
+			boxD := det.Sqrt(float64(ox*ox)+float64(oy*oy)+float64(oz*oz)) + min(max(dx, max(dy, dz)), 0)
+			if boxD > d {
+				return boxD
+			}
+			return d
+		}, lo, hi, res, p.Centre, p.Cancel)
+	}
+	return extractSurfaceNetsCancel(func(pt mesh.Vec3) float64 {
 		return p.Root.Eval(pt)
-	}, lo, hi, res, p.Centre)
+	}, lo, hi, res, p.Centre, p.Cancel)
 }
 
-// extractSurfaceNets runs deterministic 3D Surface Nets over a padded regular
-// grid around [lo, hi], guaranteeing a closed watertight 2-manifold surface
-// whenever the solid lies strictly inside the padded grid.
+// solveSym3x3 solves A*x = b for a 3x3 symmetric positive-definite matrix A
+// using deterministic Cholesky decomposition (no FMA fusion, cross-arch exact).
+func solveSym3x3(a [3][3]float64, b [3]float64) ([3]float64, bool) {
+	if !(a[0][0] > 1e-18) {
+		return [3]float64{}, false
+	}
+	l00 := det.Sqrt(a[0][0])
+	l10 := a[1][0] / l00
+	l20 := a[2][0] / l00
+	d1 := a[1][1] - float64(l10*l10)
+	if !(d1 > 1e-18) {
+		return [3]float64{}, false
+	}
+	l11 := det.Sqrt(d1)
+	l21 := (a[2][1] - float64(l20*l10)) / l11
+	d2 := a[2][2] - float64(l20*l20) - float64(l21*l21)
+	if !(d2 > 1e-18) {
+		return [3]float64{}, false
+	}
+	l22 := det.Sqrt(d2)
+
+	// Forward substitution L * y = b.
+	y0 := b[0] / l00
+	y1 := (b[1] - float64(l10*y0)) / l11
+	y2 := (b[2] - float64(l20*y0) - float64(l21*y1)) / l22
+
+	// Backward substitution L^T * x = y.
+	x2 := y2 / l22
+	x1 := (y1 - float64(l21*x2)) / l11
+	x0 := (y0 - float64(l10*x1) - float64(l20*x2)) / l00
+	return [3]float64{x0, x1, x2}, true
+}
+
+// extractSurfaceNets runs deterministic 3D Dual Contouring (cached Hermite edge
+// crossings + Tikhonov-regularized 3x3 QEF clamped inside each cell) over a
+// padded regular grid around [lo, hi], guaranteeing a closed watertight
+// 2-manifold surface while preserving crisp CAD creases and corners.
 func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int, offset mesh.Vec3) (*mesh.Mesh, error) {
+	return extractSurfaceNetsCancel(eval, lo, hi, res, offset, nil)
+}
+
+func extractSurfaceNetsCancel(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int, offset mesh.Vec3, cancel func() bool) (*mesh.Mesh, error) {
 	span := mesh.Sub(hi, lo)
 	maxSpan := max(span[0], max(span[1], span[2]))
+	if !(maxSpan > 1e-9) || math.IsInf(maxSpan, 0) || math.IsNaN(maxSpan) {
+		return nil, errors.New("build: SDF bounds are invalid")
+	}
 	h := maxSpan / float64(res)
 
 	// Pad by 2.5 voxels on all sides with a deterministic sub-voxel irrational
@@ -468,9 +650,14 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 	}
 	maxP := mesh.Vec3{hi[0] + pad, hi[1] + pad, hi[2] + pad}
 
-	nx := int(math.Ceil((maxP[0]-minP[0])/h)) + 1
-	ny := int(math.Ceil((maxP[1]-minP[1])/h)) + 1
-	nz := int(math.Ceil((maxP[2]-minP[2])/h)) + 1
+	fx := math.Ceil((maxP[0]-minP[0])/h) + 1
+	fy := math.Ceil((maxP[1]-minP[1])/h) + 1
+	fz := math.Ceil((maxP[2]-minP[2])/h) + 1
+	const maxVoxels = int64(2500000)
+	if fx > 4096 || fy > 4096 || fz > 4096 || math.IsNaN(fx) || math.IsNaN(fy) || math.IsNaN(fz) {
+		return nil, errors.New("build: SDF grid dimensions overflow voxel limit")
+	}
+	nx, ny, nz := int(fx), int(fy), int(fz)
 	if nx < 4 {
 		nx = 4
 	}
@@ -480,7 +667,7 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 	if nz < 4 {
 		nz = 4
 	}
-	if nx*ny*nz > 2500000 {
+	if int64(nx)*int64(ny) > maxVoxels || int64(nx)*int64(ny)*int64(nz) > maxVoxels {
 		return nil, fmt.Errorf("build: SDF grid %dx%dx%d exceeds voxel limit", nx, ny, nz)
 	}
 
@@ -496,6 +683,9 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 	// Sample scalar field on grid vertices.
 	vals := make([]float64, nx*ny*nz)
 	for z := 0; z < nz; z++ {
+		if cancel != nil && cancel() {
+			return nil, errors.New("build: SDF evaluation cancelled")
+		}
 		for y := 0; y < ny; y++ {
 			for x := 0; x < nx; x++ {
 				vals[gIdx(x, y, z)] = eval(gPos(x, y, z))
@@ -503,19 +693,70 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 		}
 	}
 
-	// 12 edges of a unit cube in corner order (cx,cy,cz in {0,1}).
-	cubeCorners := [8][3]int{
-		{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0},
-		{0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1},
+	// Sparse cache of Hermite zero-crossings (position + unit surface normal)
+	// computed ONCE per sign-changing grid edge (O(surface) instead of O(volume)
+	// memory — lookup-only map, never iterated so output is 100% deterministic).
+	type hermiteCrossing struct {
+		pos mesh.Vec3
+		nrm mesh.Vec3
 	}
-	cubeEdges := [12][2]int{
-		{0, 1}, {2, 3}, {4, 5}, {6, 7}, // X edges
-		{0, 2}, {1, 3}, {4, 6}, {5, 7}, // Y edges
-		{0, 4}, {1, 5}, {2, 6}, {3, 7}, // Z edges
+	type edgeKey struct {
+		axis    uint8
+		x, y, z int32
+	}
+	gradEps := float64(0.05 * h)
+	computeCrossing := func(pa, pb mesh.Vec3, va float64) hermiteCrossing {
+		loP, hiP := pa, pb
+		loV := va
+		for it := 0; it < 8; it++ {
+			mid := mesh.Scale(mesh.Add(loP, hiP), 0.5)
+			mv := eval(mid)
+			if (mv < 0) == (loV < 0) {
+				loP, loV = mid, mv
+			} else {
+				hiP = mid
+			}
+		}
+		zeroP := mesh.Scale(mesh.Add(loP, hiP), 0.5)
+		gx := eval(mesh.Vec3{zeroP[0] + gradEps, zeroP[1], zeroP[2]}) - eval(mesh.Vec3{zeroP[0] - gradEps, zeroP[1], zeroP[2]})
+		gy := eval(mesh.Vec3{zeroP[0], zeroP[1] + gradEps, zeroP[2]}) - eval(mesh.Vec3{zeroP[0], zeroP[1] - gradEps, zeroP[2]})
+		gz := eval(mesh.Vec3{zeroP[0], zeroP[1], zeroP[2] + gradEps}) - eval(mesh.Vec3{zeroP[0], zeroP[1], zeroP[2] - gradEps})
+		gl := det.Sqrt(float64(gx*gx) + float64(gy*gy) + float64(gz*gz))
+		nrm := mesh.Vec3{0, 1, 0}
+		if gl > 1e-14 {
+			nrm = mesh.Vec3{gx / gl, gy / gl, gz / gl}
+		}
+		return hermiteCrossing{pos: zeroP, nrm: nrm}
+	}
+
+	cxN, cyN, czN := nx-1, ny-1, nz-1
+	edgeCache := make(map[edgeKey]hermiteCrossing, 4096)
+	getCrossing := func(axis uint8, x, y, z int) (hermiteCrossing, bool) {
+		var va, vb float64
+		var x2, y2, z2 int
+		switch axis {
+		case 0:
+			x2, y2, z2 = x+1, y, z
+		case 1:
+			x2, y2, z2 = x, y+1, z
+		default:
+			x2, y2, z2 = x, y, z+1
+		}
+		va = vals[gIdx(x, y, z)]
+		vb = vals[gIdx(x2, y2, z2)]
+		if (va < 0) == (vb < 0) {
+			return hermiteCrossing{}, false
+		}
+		ek := edgeKey{axis: axis, x: int32(x), y: int32(y), z: int32(z)}
+		if c, ok := edgeCache[ek]; ok {
+			return c, true
+		}
+		c := computeCrossing(gPos(x, y, z), gPos(x2, y2, z2), va)
+		edgeCache[ek] = c
+		return c, true
 	}
 
 	// Cell grid has (nx-1) x (ny-1) x (nz-1) cells.
-	cxN, cyN, czN := nx-1, ny-1, nz-1
 	cIdx := func(x, y, z int) int { return (z*cyN+y)*cxN + x }
 	cellVert := make([]int32, cxN*cyN*czN)
 	for i := range cellVert {
@@ -523,58 +764,89 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 	}
 
 	m := &mesh.Mesh{}
+	const qefLambda = 1e-3
 
-	// Step 1: Place one surface vertex per sign-changing cell at the averaged
-	// bisected zero-crossing of its sign-changing edges.
+	// Step 1: Place one surface vertex per sign-changing cell by solving the
+	// Tikhonov-regularized 3x3 QEF over cached Hermite crossings on its 12 edges.
 	for z := 0; z < czN; z++ {
+		if cancel != nil && cancel() {
+			return nil, errors.New("build: SDF evaluation cancelled")
+		}
 		for y := 0; y < cyN; y++ {
 			for x := 0; x < cxN; x++ {
-				var cv [8]float64
-				var mask uint8
-				for c := 0; c < 8; c++ {
-					v := vals[gIdx(x+cubeCorners[c][0], y+cubeCorners[c][1], z+cubeCorners[c][2])]
-					cv[c] = v
-					if v < 0 {
-						mask |= 1 << c
+				var cs [12]hermiteCrossing
+				nC := 0
+				addEdge := func(axis uint8, ex, ey, ez int) {
+					if c, ok := getCrossing(axis, ex, ey, ez); ok {
+						cs[nC] = c
+						nC++
 					}
 				}
-				if mask == 0 || mask == 255 {
+				// 4 X-directed edges
+				addEdge(0, x, y, z)
+				addEdge(0, x, y+1, z)
+				addEdge(0, x, y, z+1)
+				addEdge(0, x, y+1, z+1)
+				// 4 Y-directed edges
+				addEdge(1, x, y, z)
+				addEdge(1, x+1, y, z)
+				addEdge(1, x, y, z+1)
+				addEdge(1, x+1, y, z+1)
+				// 4 Z-directed edges
+				addEdge(2, x, y, z)
+				addEdge(2, x+1, y, z)
+				addEdge(2, x, y+1, z)
+				addEdge(2, x+1, y+1, z)
+
+				if nC == 0 {
 					continue
 				}
-				var sum mesh.Vec3
-				crossings := 0
-				for _, e := range cubeEdges {
-					a, b := e[0], e[1]
-					va, vb := cv[a], cv[b]
-					if (va < 0) == (vb < 0) {
-						continue
-					}
-					pa := gPos(x+cubeCorners[a][0], y+cubeCorners[a][1], z+cubeCorners[a][2])
-					pb := gPos(x+cubeCorners[b][0], y+cubeCorners[b][1], z+cubeCorners[b][2])
-					// 8-step deterministic bisection gives sub-percent cell accuracy.
-					loP, hiP := pa, pb
-					loV := va
-					for it := 0; it < 8; it++ {
-						mid := mesh.Scale(mesh.Add(loP, hiP), 0.5)
-						mv := eval(mid)
-						if (mv < 0) == (loV < 0) {
-							loP, loV = mid, mv
-						} else {
-							hiP = mid
-						}
-					}
-					zeroP := mesh.Scale(mesh.Add(loP, hiP), 0.5)
-					sum = mesh.Add(sum, zeroP)
-					crossings++
+
+				var sumPos, sumNrm mesh.Vec3
+				for i := 0; i < nC; i++ {
+					sumPos = mesh.Add(sumPos, cs[i].pos)
+					sumNrm = mesh.Add(sumNrm, cs[i].nrm)
 				}
-				if crossings == 0 {
-					continue
+				invN := 1.0 / float64(nC)
+				massPt := mesh.Scale(sumPos, invN)
+
+				// Build QEF normal equations centered at massPt:
+				//   A = sum(n_i * n_i^T) + lambda * I
+				//   b = sum((n_i . (p_i - massPt)) * n_i)
+				var matA [3][3]float64
+				var vecB [3]float64
+				matA[0][0], matA[1][1], matA[2][2] = qefLambda, qefLambda, qefLambda
+				for i := 0; i < nC; i++ {
+					nk := cs[i].nrm
+					qk := mesh.Sub(cs[i].pos, massPt)
+					rhs := mesh.Dot(nk, qk)
+					matA[0][0] += float64(nk[0] * nk[0])
+					matA[0][1] += float64(nk[0] * nk[1])
+					matA[0][2] += float64(nk[0] * nk[2])
+					matA[1][1] += float64(nk[1] * nk[1])
+					matA[1][2] += float64(nk[1] * nk[2])
+					matA[2][2] += float64(nk[2] * nk[2])
+					vecB[0] += float64(rhs * nk[0])
+					vecB[1] += float64(rhs * nk[1])
+					vecB[2] += float64(rhs * nk[2])
 				}
-				pt := mesh.Scale(sum, 1.0/float64(crossings))
+				matA[1][0] = matA[0][1]
+				matA[2][0] = matA[0][2]
+				matA[2][1] = matA[1][2]
+
+				pt := massPt
+				if dx, ok := solveSym3x3(matA, vecB); ok {
+					stepLen := det.Sqrt(float64(dx[0]*dx[0]) + float64(dx[1]*dx[1]) + float64(dx[2]*dx[2]))
+					// Reject unstable extrapolations far outside the cell.
+					if stepLen <= float64(1.25*h) {
+						pt = mesh.Add(massPt, mesh.Vec3{dx[0], dx[1], dx[2]})
+					}
+				}
+
 				// Clamp strictly inside the cell interior so distinct cells can
 				// never collapse onto a shared face/corner and weld non-manifold.
 				cellLo := gPos(x, y, z)
-				margin := float64(0.02 * h)
+				margin := float64(0.01 * h)
 				for a := 0; a < 3; a++ {
 					loC := cellLo[a] + margin
 					hiC := cellLo[a] + h - margin
@@ -584,8 +856,10 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 						pt[a] = hiC
 					}
 				}
-				// Analytical central-difference gradient normal at pt.
-				eps := float64(0.25 * h)
+
+				// Analytical central-difference gradient normal at pt, falling
+				// back to averaged Hermite normal on sharp singularities.
+				eps := float64(0.2 * h)
 				gx := eval(mesh.Vec3{pt[0] + eps, pt[1], pt[2]}) - eval(mesh.Vec3{pt[0] - eps, pt[1], pt[2]})
 				gy := eval(mesh.Vec3{pt[0], pt[1] + eps, pt[2]}) - eval(mesh.Vec3{pt[0], pt[1] - eps, pt[2]})
 				gz := eval(mesh.Vec3{pt[0], pt[1], pt[2] + eps}) - eval(mesh.Vec3{pt[0], pt[1], pt[2] - eps})
@@ -593,6 +867,8 @@ func extractSurfaceNets(eval func(mesh.Vec3) float64, lo, hi mesh.Vec3, res int,
 				nrm := mesh.Vec3{0, 1, 0}
 				if gl > 1e-14 {
 					nrm = mesh.Vec3{gx / gl, gy / gl, gz / gl}
+				} else if nl := vecLen(sumNrm); nl > 1e-14 {
+					nrm = mesh.Vec3{sumNrm[0] / nl, sumNrm[1] / nl, sumNrm[2] / nl}
 				}
 				vi := int32(len(m.Positions))
 				m.Positions = append(m.Positions, mesh.Add(pt, offset))

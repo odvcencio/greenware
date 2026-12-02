@@ -19,6 +19,15 @@ import (
 	"m31labs.dev/greenware/units"
 )
 
+// Origin records the lossless authoring provenance of a resolved Node in the
+// caller's `.gw` source file (excluded from JSON/FIR hashing).
+type Origin struct {
+	Span     diag.Span              // exact byte span of this declaration in source
+	CallName string                 // non-empty when emitted by a template call (e.g. "hw.hex_bolt")
+	CallSpan diag.Span              // exact byte span of the outer template call in the caller's .gw
+	CallArgs map[string]units.Value // evaluated formal arguments of that template call
+}
+
 // Field is one evaluated field of a node.
 type Field struct {
 	Name  string      `json:"name"`
@@ -55,11 +64,14 @@ type Node struct {
 	// Copies holds, on a linear array that names its `index`, the body again
 	// for copies 1 to count-1, each resolved with `index` bound to the copy's
 	// number. Children is copy 0. It is empty when the array names no index.
-	Copies [][]*Node `json:"-"`
+	Copies [][]*Node `json:"copies,omitempty"`
 	Else   []*Node   `json:"else,omitempty"`
 	// Loft carries the points of a loft whose rule is an author's `vertex`
 	// expression, so a level can evaluate them at its own column count.
 	Loft *LoftRule `json:"-"`
+	// Origin records exact `.gw` source provenance (call site / block span) for
+	// lossless interactive editing without affecting FIR hashes.
+	Origin *Origin `json:"-"`
 }
 
 // Get returns a field's value.

@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 
+	"m31labs.dev/greenware/det"
 	"m31labs.dev/greenware/diag"
 	"m31labs.dev/greenware/kernel/build"
 	"m31labs.dev/greenware/kernel/mesh"
@@ -60,8 +61,9 @@ func (e *elab) torus(n *resolve.Node) (*mesh.Mesh, error) {
 	if !ok {
 		return nil, errors.New("a torus along a negative axis is not supported yet")
 	}
-	var arc float64
+	var arcStart, arc float64
 	if a, ok := n.Get("arc"); ok && len(a.Elems) == 2 {
+		arcStart = a.Elems[0].Num
 		arc = a.Elems[1].Num - a.Elems[0].Num
 	}
 	p := build.TorusParams{
@@ -71,6 +73,7 @@ func (e *elab) torus(n *resolve.Node) (*mesh.Mesh, error) {
 		MinorRadius:   num(n, "minor_radius"),
 		MajorSegments: int(num(n, "major_segments")),
 		MinorSegments: int(num(n, "minor_segments")),
+		ArcStart:      arcStart,
 		Arc:           arc,
 	}
 	p = build.RetessellateTorus(p, e.maxErr)
@@ -120,10 +123,39 @@ func (e *elab) nurbsSurface(n *resolve.Node) (*mesh.Mesh, error) {
 	}
 	segU := int(num(n, "seg_u"))
 	segV := int(num(n, "seg_v"))
-	if e.maxErr > 0 {
-		// Deterministic coarse LOD reduction when max_error is requested.
-		segU = max(4, segU/2)
-		segV = max(4, segV/2)
+	if e.maxErr > 0 && len(pts) > 0 {
+		// Scale segment count from actual geometric max_error relative to
+		// control-net diagonal rather than halving blindly on any max_error > 0.
+		lo, hi := pts[0].Pos, pts[0].Pos
+		for _, pt := range pts[1:] {
+			for a := 0; a < 3; a++ {
+				if pt.Pos[a] < lo[a] {
+					lo[a] = pt.Pos[a]
+				}
+				if pt.Pos[a] > hi[a] {
+					hi[a] = pt.Pos[a]
+				}
+			}
+		}
+		d := mesh.Sub(hi, lo)
+		diag := mesh.Len(d)
+		if diag > 0 {
+			// For a smooth patch of span diag, chord error ~ diag / (8 * seg^2).
+			needed := int(math.Ceil(det.Sqrt(diag / float64(8.0*e.maxErr))))
+			if needed < 4 {
+				needed = 4
+			}
+			if segU > needed {
+				segU = needed
+			}
+			if segV > needed {
+				segV = needed
+			}
+		}
+	}
+	var cancelFn func() bool
+	if e.ctx != nil {
+		cancelFn = func() bool { return e.ctx.Err() != nil }
 	}
 	return build.NURBSSurface(build.NURBSSurfaceParams{
 		Centre:    vec3(n, "at"),
@@ -135,6 +167,7 @@ func (e *elab) nurbsSurface(n *resolve.Node) (*mesh.Mesh, error) {
 		SegU:      segU,
 		SegV:      segV,
 		Thickness: num(n, "thickness"),
+		Cancel:    cancelFn,
 	})
 }
 
@@ -220,13 +253,27 @@ func (e *elab) booleanShape(n *resolve.Node, c wctx) (*mesh.Mesh, error) {
 	if len(operands) < 2 {
 		return nil, fmt.Errorf("boolean requires at least 2 child shapes, got %d", len(operands))
 	}
-	acc := operands[0]
-	for i := 1; i < len(operands); i++ {
-		next, err := build.Boolean(op, acc, operands[i], build.BooleanOptions{Resolution: res})
+	var acc *mesh.Mesh
+	var err error
+	var cancelFn func() bool
+	if e.ctx != nil {
+		cancelFn = func() bool { return e.ctx.Err() != nil }
+	}
+	if res > 0 {
+		// Compose all volumetric operands in a single SDF extraction pass.
+		acc, err = build.BooleanVolumetricMultiCancel(op, operands, res, cancelFn)
 		if err != nil {
 			return nil, err
 		}
-		acc = next
+	} else {
+		acc = operands[0]
+		for i := 1; i < len(operands); i++ {
+			next, err := build.Boolean(op, acc, operands[i], build.BooleanOptions{Resolution: 0})
+			if err != nil {
+				return nil, err
+			}
+			acc = next
+		}
 	}
 	if at := vec3(n, "at"); at != (mesh.Vec3{}) {
 		acc = acc.Translate(at)
@@ -244,12 +291,30 @@ func (e *elab) sdfShape(n *resolve.Node) (*mesh.Mesh, error) {
 		res = 32
 	}
 	if e.maxErr > 0 {
-		res = max(12, res/2)
+		if lo, hi, ok := root.EstimateBounds(); ok {
+			sp := mesh.Sub(hi, lo)
+			maxSpan := max(sp[0], max(sp[1], sp[2]))
+			if maxSpan > 0 {
+				// QEF/Dual Contouring error is bounded by ~h/2 = maxSpan/(2*res).
+				needed := int(math.Ceil(maxSpan / (2.0 * e.maxErr)))
+				if needed < 10 {
+					needed = 10
+				}
+				if res > needed {
+					res = needed
+				}
+			}
+		}
 	}
+	var cancelFn func() bool
+	if e.ctx != nil {
+		cancelFn = func() bool { return e.ctx.Err() != nil }
+	}
+	// Root `at` is already encoded in root.Centre via buildSDFNode.
 	return build.BuildSDF(build.SDFParams{
 		Root:       root,
-		Centre:     vec3(n, "at"),
 		Resolution: res,
+		Cancel:     cancelFn,
 	})
 }
 
@@ -279,6 +344,7 @@ func (e *elab) buildSDFNode(n *resolve.Node) (build.SDFNode, error) {
 		}
 		node := build.SDFNode{
 			Kind:      kind,
+			Centre:    vec3(n, "at"),
 			Smooth:    num(n, "smooth"),
 			Thickness: num(n, "thickness"),
 			Round:     num(n, "round"),
@@ -295,6 +361,9 @@ func (e *elab) buildSDFNode(n *resolve.Node) (build.SDFNode, error) {
 		}
 		if len(node.Children) == 0 {
 			return build.SDFNode{}, errors.New("sdf block requires at least one child shape or nested sdf")
+		}
+		if (kind == build.SDFShell || kind == build.SDFRound) && len(node.Children) != 1 {
+			return build.SDFNode{}, fmt.Errorf("sdf %q requires exactly 1 child, got %d", label(n, "op"), len(node.Children))
 		}
 		return node, nil
 

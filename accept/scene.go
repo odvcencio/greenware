@@ -170,19 +170,32 @@ func newScene(doc *gltf.Document) *scene {
 	return s
 }
 
-// hiddenByExtension reads KHR_node_visibility {"visible": false}.
+// hiddenByExtension reads KHR_node_visibility {"visible": false} as well as
+// extras {"visible": false} or {"hidden": true} for cross-consumer parity.
 func hiddenByExtension(n *gltf.Node) bool {
-	raw, ok := n.Extensions["KHR_node_visibility"]
-	if !ok {
-		return false
+	if raw, ok := n.Extensions["KHR_node_visibility"]; ok {
+		var v struct {
+			Visible *bool `json:"visible"`
+		}
+		if json.Unmarshal(raw, &v) == nil && v.Visible != nil && !*v.Visible {
+			return true
+		}
 	}
-	var v struct {
-		Visible *bool `json:"visible"`
+	if len(n.Extras) > 0 {
+		var ex struct {
+			Visible *bool `json:"visible"`
+			Hidden  *bool `json:"hidden"`
+		}
+		if json.Unmarshal(n.Extras, &ex) == nil {
+			if ex.Visible != nil && !*ex.Visible {
+				return true
+			}
+			if ex.Hidden != nil && *ex.Hidden {
+				return true
+			}
+		}
 	}
-	if json.Unmarshal(raw, &v) != nil || v.Visible == nil {
-		return false
-	}
-	return !*v.Visible
+	return false
 }
 
 // position is the model-frame origin of node i.

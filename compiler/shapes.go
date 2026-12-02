@@ -35,6 +35,10 @@ func buildAxis(a rune) build.Axis {
 
 // shape builds one shape at the current level and hands it to the walk.
 func (e *elab) shape(n *resolve.Node, c wctx) {
+	if e.ctx != nil && e.ctx.Err() != nil {
+		e.report(diag.CodeUnsupported, e.spanOfShape(n), "build cancelled: %v", e.ctx.Err())
+		return
+	}
 	name := effName(n, c.refl)
 	if c.dropped || (name != "" && e.drop[name]) || (n.Name != "" && e.drop[n.Name]) {
 		return
@@ -57,57 +61,85 @@ func (e *elab) shape(n *resolve.Node, c wctx) {
 		e.maxErr = 0
 		defer func() { e.maxErr = saved }()
 	}
-	switch n.Kind {
-	case "cylinder":
-		m, err = e.cylinder(n)
-	case "cone":
-		m, err = e.cone(n)
-	case "sphere":
-		m, err = e.sphere(n)
-	case "capsule":
-		m, err = e.capsule(n)
-	case "torus":
-		m, err = e.torus(n)
-	case "extrude":
-		m, err = e.extrude(n)
-	case "nurbs_surface":
-		m, err = e.nurbsSurface(n)
-	case "mesh":
-		m, err = e.meshImport(n)
-	case "boolean":
-		m, err = e.booleanShape(n, c)
-	case "sdf":
-		m, err = e.sdfShape(n)
-	case "sweep":
-		m, err = e.sweep(n)
-	case "lathe":
-		m, err = e.lathe(n)
-	case "loft":
-		m, err = e.loft(n)
-	case "ellipsoid":
-		m, err = e.ellipsoid(n)
-	case "tube":
-		m, err = e.tube(n)
-	case "box":
-		m, err = e.box(n)
-	default:
-		e.report(diag.CodeUnsupported, e.spanOfShape(n), "the shape `%s` is not supported yet by the compiler", n.Kind)
-		return
+
+	var cacheKey string
+	canCache := false
+	if e.cache != nil {
+		cacheKey, canCache = shapeCacheKey(n, e.maxErr, e.drop, e.keep)
 	}
-	if err != nil {
-		e.fail(n.Name, err)
-		return
+	if canCache {
+		if cachedM, cachedErr, hit := e.cache.get(cacheKey); hit {
+			m = cachedM
+			if cachedErr > e.lodErr {
+				e.lodErr = cachedErr
+			}
+			goto cachedDone
+		}
 	}
-	if sub := child(n, "subdivide"); sub != nil {
-		m, err = build.Subdivide(m, build.SubdivideOptions{
-			Levels:      int(num(sub, "levels")),
-			CreaseAngle: num(sub, "crease"),
-		})
+	{
+		prevLodErr := e.lodErr
+		e.lodErr = 0
+		switch n.Kind {
+		case "cylinder":
+			m, err = e.cylinder(n)
+		case "cone":
+			m, err = e.cone(n)
+		case "sphere":
+			m, err = e.sphere(n)
+		case "capsule":
+			m, err = e.capsule(n)
+		case "torus":
+			m, err = e.torus(n)
+		case "extrude":
+			m, err = e.extrude(n)
+		case "nurbs_surface":
+			m, err = e.nurbsSurface(n)
+		case "mesh":
+			m, err = e.meshImport(n)
+		case "boolean":
+			m, err = e.booleanShape(n, c)
+		case "sdf":
+			m, err = e.sdfShape(n)
+		case "sweep":
+			m, err = e.sweep(n)
+		case "lathe":
+			m, err = e.lathe(n)
+		case "loft":
+			m, err = e.loft(n)
+		case "ellipsoid":
+			m, err = e.ellipsoid(n)
+		case "tube":
+			m, err = e.tube(n)
+		case "box":
+			m, err = e.box(n)
+		default:
+			e.lodErr = prevLodErr
+			e.report(diag.CodeUnsupported, e.spanOfShape(n), "the shape `%s` is not supported yet by the compiler", n.Kind)
+			return
+		}
+		shapeLodErr := e.lodErr
+		if prevLodErr > e.lodErr {
+			e.lodErr = prevLodErr
+		}
 		if err != nil {
 			e.fail(n.Name, err)
 			return
 		}
+		if sub := child(n, "subdivide"); sub != nil {
+			m, err = build.Subdivide(m, build.SubdivideOptions{
+				Levels:      int(num(sub, "levels")),
+				CreaseAngle: num(sub, "crease"),
+			})
+			if err != nil {
+				e.fail(n.Name, err)
+				return
+			}
+		}
+		if canCache && m != nil && !e.failed() {
+			e.cache.put(cacheKey, m, shapeLodErr)
+		}
 	}
+cachedDone:
 	if rest, has := n.Get("rest_on"); has && rest.Valid() {
 		if lo, _, okB := m.Bounds(); okB {
 			m = m.Translate(mesh.Vec3{0, rest.Num - lo[1], 0})

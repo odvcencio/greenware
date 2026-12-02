@@ -2,6 +2,7 @@ package render
 
 import (
 	"math"
+	"sort"
 
 	"m31labs.dev/greenware/det"
 	"m31labs.dev/greenware/internal/pbrcolor"
@@ -143,76 +144,71 @@ func clipNearPlane(poly []clipVert) []clipVert {
 	return out
 }
 
-func renderSingle(sc *evaledScene, w, h int, mode Mode, cam Camera, showSockets bool, badge string) (*kimage.RGBA8, int, int, []ProjectedSocket) {
-	img := kimage.New(w, h)
-	zbuf := make([]float64, w*h)
-	for i := range zbuf {
-		zbuf[i] = math.Inf(1)
-	}
-
-	// Fill background.
-	switch mode {
-	case ModeSilhouette:
+func renderSingleFull(sc *evaledScene, w, h int, mode Mode, cam Camera, showSockets bool, badge string, ssaa bool) (*kimage.RGBA8, []float64, []int32, int, int, []ProjectedSocket) {
+	if ssaa && w*2 <= maxSide && h*2 <= maxSide && (mode == ModeShaded || mode == ModeCrease || mode == ModeWireframe) {
+		rw, rh := w*2, h*2
+		linHi, zHi, idHi, drawn, _ := rasterizeScenePass(sc, rw, rh, mode, cam)
+		img := kimage.New(w, h)
+		zOut := make([]float64, w*h)
+		idOut := make([]int32, w*h)
+		covered := 0
 		for y := 0; y < h; y++ {
 			for x := 0; x < w; x++ {
-				setPix(img, x, y, 0, 0, 0, 255)
+				var sum [3]float64
+				minZ := math.Inf(1)
+				winID := int32(-1)
+				for sy := 0; sy < 2; sy++ {
+					for sx := 0; sx < 2; sx++ {
+						ii := (y*2+sy)*rw + (x*2 + sx)
+						sum[0] += linHi[ii][0]
+						sum[1] += linHi[ii][1]
+						sum[2] += linHi[ii][2]
+						if zHi[ii] < minZ {
+							minZ = zHi[ii]
+							winID = idHi[ii]
+						}
+					}
+				}
+				idx := y*w + x
+				zOut[idx] = minZ
+				idOut[idx] = winID
+				if !math.IsInf(minZ, 1) {
+					covered++
+				}
+				r8 := tonemapToSRGB8(float64(sum[0] * 0.25))
+				g8 := tonemapToSRGB8(float64(sum[1] * 0.25))
+				b8 := tonemapToSRGB8(float64(sum[2] * 0.25))
+				setPix(img, x, y, r8, g8, b8, 255)
 			}
 		}
-	case ModeDepth, ModeNormal:
+		vp := makeViewProj(cam, w, h, sc.minB, sc.maxB)
+		projSockets := overlaySocketsAndBadge(img, sc, w, h, vp, showSockets, badge)
+		return img, zOut, idOut, drawn, covered, projSockets
+	}
+
+	linFB, zbuf, idbuf, drawn, imgDirect := rasterizeScenePass(sc, w, h, mode, cam)
+	img := imgDirect
+	if img == nil {
+		img = kimage.New(w, h)
 		for y := 0; y < h; y++ {
 			for x := 0; x < w; x++ {
-				setPix(img, x, y, 16, 18, 22, 255)
-			}
-		}
-	default:
-		// Clean vertical studio backdrop gradient (dark charcoal-slate).
-		for y := 0; y < h; y++ {
-			f := float64(y) / float64(max(1, h-1))
-			r := uint8(34 - int(float64(f*12)))
-			g := uint8(39 - int(float64(f*13)))
-			b := uint8(48 - int(float64(f*15)))
-			for x := 0; x < w; x++ {
-				setPix(img, x, y, r, g, b, 255)
+				idx := y*w + x
+				setPix(img, x, y, tonemapToSRGB8(linFB[idx][0]), tonemapToSRGB8(linFB[idx][1]), tonemapToSRGB8(linFB[idx][2]), 255)
 			}
 		}
 	}
-
-	vp := makeViewProj(cam, w, h, sc.minB, sc.maxB)
-
-	// Compute deterministic 3-point studio light directions in world space
-	// relative to the camera so every canonical view is well-lit.
-	camFwd := unitOr(mesh.Sub(cam.Target, cam.Eye), mesh.Vec3{0, 0, -1})
-	camRight := unitOr(mesh.Cross(camFwd, unitOr(cam.Up, mesh.Vec3{0, 1, 0})), mesh.Vec3{1, 0, 0})
-	camUp := mesh.Cross(camRight, camFwd)
-	keyDir := unitOr(mesh.Add(mesh.Add(mesh.Scale(camRight, 0.55), mesh.Scale(camUp, 0.72)), mesh.Scale(camFwd, -0.42)), mesh.Vec3{0.4, 0.8, 0.4})
-	fillDir := unitOr(mesh.Add(mesh.Add(mesh.Scale(camRight, -0.75), mesh.Scale(camUp, 0.25)), mesh.Scale(camFwd, -0.60)), mesh.Vec3{-0.7, 0.3, 0.5})
-	rimDir := unitOr(mesh.Add(mesh.Scale(camUp, 0.55), mesh.Scale(camFwd, 0.83)), mesh.Vec3{0, 0.6, -0.8})
-
-	drawn := 0
-	var polyBuf [3]clipVert
-
-	for _, tr := range sc.tris {
-		mat := sc.materials[tr.mat]
-		polyBuf[0] = clipVert{clip: projectClip(vp.vp, tr.p[0]), world: tr.p[0], nrm: tr.n[0], uv: tr.uv[0], bary: [3]float64{1, 0, 0}}
-		polyBuf[1] = clipVert{clip: projectClip(vp.vp, tr.p[1]), world: tr.p[1], nrm: tr.n[1], uv: tr.uv[1], bary: [3]float64{0, 1, 0}}
-		polyBuf[2] = clipVert{clip: projectClip(vp.vp, tr.p[2]), world: tr.p[2], nrm: tr.n[2], uv: tr.uv[2], bary: [3]float64{0, 0, 1}}
-		clipped := clipNearPlane(polyBuf[:])
-		if len(clipped) < 3 {
-			continue
-		}
-		drawn++
-		for k := 1; k+1 < len(clipped); k++ {
-			rasterizeTri(img, zbuf, w, h, clipped[0], clipped[k], clipped[k+1], mat, mode, vp, keyDir, fillDir, rimDir)
-		}
-	}
-
 	covered := 0
 	for _, z := range zbuf {
 		if !math.IsInf(z, 1) {
 			covered++
 		}
 	}
+	vp := makeViewProj(cam, w, h, sc.minB, sc.maxB)
+	projSockets := overlaySocketsAndBadge(img, sc, w, h, vp, showSockets, badge)
+	return img, zbuf, idbuf, drawn, covered, projSockets
+}
 
+func overlaySocketsAndBadge(img *kimage.RGBA8, sc *evaledScene, w, h int, vp viewProj, showSockets bool, badge string) []ProjectedSocket {
 	var projSockets []ProjectedSocket
 	if showSockets || len(sc.sockets) > 0 {
 		for _, sk := range sc.sockets {
@@ -239,22 +235,187 @@ func renderSingle(sc *evaledScene, w, h int, mode Mode, cam Camera, showSockets 
 			}
 		}
 	}
-
 	if badge != "" {
 		drawBadge(img, 6, 6, badge)
 	}
-	return img, drawn, covered, projSockets
+	return projSockets
 }
 
-func rasterizeTri(
+func rasterizeScenePass(sc *evaledScene, w, h int, mode Mode, cam Camera) (linFB [][3]float64, zbuf []float64, idbuf []int32, drawn int, imgDirect *kimage.RGBA8) {
+	nPix := w * h
+	zbuf = make([]float64, nPix)
+	idbuf = make([]int32, nPix)
+	for i := range zbuf {
+		zbuf[i] = math.Inf(1)
+		idbuf[i] = -1
+	}
+
+	useDirect := mode == ModeSilhouette || mode == ModeDepth || mode == ModeNormal || mode == ModeObjectID
+	var nrmBuf []mesh.Vec3
+	if useDirect {
+		imgDirect = kimage.New(w, h)
+		switch mode {
+		case ModeSilhouette:
+			for y := 0; y < h; y++ {
+				for x := 0; x < w; x++ {
+					setPix(imgDirect, x, y, 0, 0, 0, 255)
+				}
+			}
+		default:
+			for y := 0; y < h; y++ {
+				for x := 0; x < w; x++ {
+					setPix(imgDirect, x, y, 16, 18, 22, 255)
+				}
+			}
+		}
+	} else {
+		linFB = make([][3]float64, nPix)
+		if mode == ModeCrease {
+			nrmBuf = make([]mesh.Vec3, nPix)
+		}
+		// Studio backdrop gradient in linear light.
+		for y := 0; y < h; y++ {
+			f := float64(y) / float64(max(1, h-1))
+			r := uint8(34 - int(float64(f*12)))
+			g := uint8(39 - int(float64(f*13)))
+			b := uint8(48 - int(float64(f*15)))
+			lr, lg, lb := pbrcolor.Linear(r), pbrcolor.Linear(g), pbrcolor.Linear(b)
+			rowOff := y * w
+			for x := 0; x < w; x++ {
+				linFB[rowOff+x] = [3]float64{lr, lg, lb}
+			}
+		}
+	}
+
+	vp := makeViewProj(cam, w, h, sc.minB, sc.maxB)
+	camFwd := unitOr(mesh.Sub(cam.Target, cam.Eye), mesh.Vec3{0, 0, -1})
+	camRight := unitOr(mesh.Cross(camFwd, unitOr(cam.Up, mesh.Vec3{0, 1, 0})), mesh.Vec3{1, 0, 0})
+	camUp := mesh.Cross(camRight, camFwd)
+	keyDir := unitOr(mesh.Add(mesh.Add(mesh.Scale(camRight, 0.55), mesh.Scale(camUp, 0.72)), mesh.Scale(camFwd, -0.42)), mesh.Vec3{0.4, 0.8, 0.4})
+	fillDir := unitOr(mesh.Add(mesh.Add(mesh.Scale(camRight, -0.75), mesh.Scale(camUp, 0.25)), mesh.Scale(camFwd, -0.60)), mesh.Vec3{-0.7, 0.3, 0.5})
+	rimDir := unitOr(mesh.Add(mesh.Scale(camUp, 0.55), mesh.Scale(camFwd, 0.83)), mesh.Vec3{0, 0.6, -0.8})
+
+	type blendItem struct {
+		idx   int
+		depth float64
+	}
+	var blends []blendItem
+	var polyBuf [3]clipVert
+
+	// Pass 1: Opaque and Alpha-Mask triangles first (writing depth & ID).
+	for ti, tr := range sc.tris {
+		mat := sc.materials[tr.mat]
+		if mat.alphaBlend {
+			cent := mesh.Vec3{
+				(tr.p[0][0] + tr.p[1][0] + tr.p[2][0]) / 3.0,
+				(tr.p[0][1] + tr.p[1][1] + tr.p[2][1]) / 3.0,
+				(tr.p[0][2] + tr.p[1][2] + tr.p[2][2]) / 3.0,
+			}
+			blends = append(blends, blendItem{idx: ti, depth: -mat4Point(vp.view, cent)[2]})
+			continue
+		}
+		polyBuf[0] = clipVert{clip: projectClip(vp.vp, tr.p[0]), world: tr.p[0], nrm: tr.n[0], uv: tr.uv[0], bary: [3]float64{1, 0, 0}}
+		polyBuf[1] = clipVert{clip: projectClip(vp.vp, tr.p[1]), world: tr.p[1], nrm: tr.n[1], uv: tr.uv[1], bary: [3]float64{0, 1, 0}}
+		polyBuf[2] = clipVert{clip: projectClip(vp.vp, tr.p[2]), world: tr.p[2], nrm: tr.n[2], uv: tr.uv[2], bary: [3]float64{0, 0, 1}}
+		clipped := clipNearPlane(polyBuf[:])
+		if len(clipped) < 3 {
+			continue
+		}
+		drawn++
+		for k := 1; k+1 < len(clipped); k++ {
+			rasterizeTriLinear(imgDirect, linFB, zbuf, idbuf, nrmBuf, w, h, clipped[0], clipped[k], clipped[k+1], mat, tr.nodeID, mode, vp, keyDir, fillDir, rimDir, false)
+		}
+	}
+
+	// Pass 2: Transparent (ALPHA_BLEND) triangles sorted deterministically back-to-front
+	// by (centroidEyeZ desc, primitiveIndex asc) composited in LINEAR light!
+	if len(blends) > 0 {
+		sort.Slice(blends, func(i, j int) bool {
+			if blends[i].depth != blends[j].depth {
+				return blends[i].depth > blends[j].depth
+			}
+			return blends[i].idx < blends[j].idx
+		})
+		for _, bi := range blends {
+			tr := sc.tris[bi.idx]
+			mat := sc.materials[tr.mat]
+			polyBuf[0] = clipVert{clip: projectClip(vp.vp, tr.p[0]), world: tr.p[0], nrm: tr.n[0], uv: tr.uv[0], bary: [3]float64{1, 0, 0}}
+			polyBuf[1] = clipVert{clip: projectClip(vp.vp, tr.p[1]), world: tr.p[1], nrm: tr.n[1], uv: tr.uv[1], bary: [3]float64{0, 1, 0}}
+			polyBuf[2] = clipVert{clip: projectClip(vp.vp, tr.p[2]), world: tr.p[2], nrm: tr.n[2], uv: tr.uv[2], bary: [3]float64{0, 0, 1}}
+			clipped := clipNearPlane(polyBuf[:])
+			if len(clipped) < 3 {
+				continue
+			}
+			drawn++
+			for k := 1; k+1 < len(clipped); k++ {
+				rasterizeTriLinear(imgDirect, linFB, zbuf, idbuf, nrmBuf, w, h, clipped[0], clipped[k], clipped[k+1], mat, tr.nodeID, mode, vp, keyDir, fillDir, rimDir, true)
+			}
+		}
+	}
+
+	// Post-pass crease & silhouette edge overlay for ModeCrease (coplanar diagonals
+	// vanish completely while real >=30deg creases, part boundaries, and silhouettes pop!).
+	if mode == ModeCrease && linFB != nil && nrmBuf != nil {
+		const creaseDot = 0.8660254037844386 // cos(30 deg)
+		edges := make([]bool, nPix)
+		for y := 1; y < h-1; y++ {
+			for x := 1; x < w-1; x++ {
+				idx := y*w + x
+				zc := zbuf[idx]
+				if math.IsInf(zc, 1) {
+					continue
+				}
+				idc := idbuf[idx]
+				nc := nrmBuf[idx]
+				depthThresh := float64(0.04 * zc)
+				for _, off := range [4]int{-1, 1, -w, w} {
+					ni := idx + off
+					zn := zbuf[ni]
+					if math.IsInf(zn, 1) || idbuf[ni] != idc || math.Abs(zn-zc) > depthThresh {
+						edges[idx] = true
+						break
+					}
+					if mesh.Dot(nc, nrmBuf[ni]) < creaseDot {
+						edges[idx] = true
+						break
+					}
+				}
+			}
+		}
+		for i, isEdge := range edges {
+			if isEdge {
+				linFB[i][0] = float64(linFB[i][0] * 0.12)
+				linFB[i][1] = float64(linFB[i][1] * 0.12)
+				linFB[i][2] = float64(linFB[i][2] * 0.12)
+			}
+		}
+	}
+
+	return linFB, zbuf, idbuf, drawn, imgDirect
+}
+
+func objectIDColor(id int32) (uint8, uint8, uint8) {
+	h := uint32(id+1) * 2654435761
+	r := uint8(64 + ((h >> 16) & 0xbf))
+	g := uint8(64 + ((h >> 8) & 0xbf))
+	b := uint8(64 + (h & 0xbf))
+	return r, g, b
+}
+
+func rasterizeTriLinear(
 	img *kimage.RGBA8,
+	linFB [][3]float64,
 	zbuf []float64,
+	idbuf []int32,
+	nrmBuf []mesh.Vec3,
 	w, h int,
 	a, b, c clipVert,
 	mat materialState,
+	nodeID int32,
 	mode Mode,
 	vp viewProj,
 	keyDir, fillDir, rimDir mesh.Vec3,
+	transparentPass bool,
 ) {
 	if a.clip[3] <= 1e-6 || b.clip[3] <= 1e-6 || c.clip[3] <= 1e-6 {
 		return
@@ -302,6 +463,14 @@ func rasterizeTri(
 		depthSpan = 1.0
 	}
 
+	// Top-left edge fill rule (screen Y increases downward, CCW area < 0):
+	// an edge p0->p1 owns pixels lying exactly on it iff it goes downward (y1>y0)
+	// or horizontally leftward (y1==y0 && x1<x0), preventing double-shading along
+	// shared diagonals in transparent passes!
+	tl0 := (cy > by) || (cy == by && cx < bx) // edge b->c
+	tl1 := (ay > cy) || (ay == cy && ax < cx) // edge c->a
+	tl2 := (by > ay) || (by == ay && bx < ax) // edge a->b
+
 	for py := minY; py <= maxY; py++ {
 		sy := float64(py) + 0.5
 		for px := minX; px <= maxX; px++ {
@@ -309,7 +478,7 @@ func rasterizeTri(
 			e0 := float64((cx-bx)*(sy-by)) - float64((cy-by)*(sx-bx))
 			e1 := float64((ax-cx)*(sy-cy)) - float64((ay-cy)*(sx-cx))
 			e2 := float64((bx-ax)*(sy-ay)) - float64((by-ay)*(sx-ax))
-			if e0 > 0 || e1 > 0 || e2 > 0 {
+			if e0 > 0 || (e0 == 0 && !tl0) || e1 > 0 || (e1 == 0 && !tl1) || e2 > 0 || (e2 == 0 && !tl2) {
 				continue
 			}
 			l0 := float64(e0 * invArea)
@@ -334,14 +503,40 @@ func rasterizeTri(
 				continue
 			}
 
+			// Evaluate base color & alpha BEFORE any depth/silhouette/ID write so
+			// ALPHA_MASK cutoffs and zero-alpha BLEND fragments discard consistently
+			// across ALL modes!
+			albedo := mat.baseColor
+			if mat.tex != nil && (mat.alphaMask || mat.alphaBlend || (mode != ModeSilhouette && mode != ModeDepth && mode != ModeNormal && mode != ModeObjectID)) {
+				u := float64(w0*a.uv[0]) + float64(w1*b.uv[0]) + float64(w2*c.uv[0])
+				v := float64(w0*a.uv[1]) + float64(w1*b.uv[1]) + float64(w2*c.uv[1])
+				ts := mat.tex.sampleLinear(u, v)
+				albedo[0] = float64(albedo[0] * ts[0])
+				albedo[1] = float64(albedo[1] * ts[1])
+				albedo[2] = float64(albedo[2] * ts[2])
+				albedo[3] = float64(albedo[3] * ts[3])
+			}
+			if mat.alphaMask && albedo[3] < mat.alphaCutoff {
+				continue
+			}
+			if transparentPass && albedo[3] <= 1e-6 {
+				continue
+			}
+
 			if mode == ModeSilhouette {
-				zbuf[idx] = eyeZ
+				if !transparentPass {
+					zbuf[idx] = eyeZ
+					idbuf[idx] = nodeID
+				}
 				setPix(img, px, py, 255, 255, 255, 255)
 				continue
 			}
 
 			if mode == ModeDepth {
-				zbuf[idx] = eyeZ
+				if !transparentPass {
+					zbuf[idx] = eyeZ
+					idbuf[idx] = nodeID
+				}
 				t := 1.0 - (eyeZ-vp.near)/depthSpan
 				if t < 0 {
 					t = 0
@@ -350,6 +545,16 @@ func rasterizeTri(
 				}
 				v := uint8(math.RoundToEven(float64(t * 255)))
 				setPix(img, px, py, v, v, v, 255)
+				continue
+			}
+
+			if mode == ModeObjectID {
+				if !transparentPass {
+					zbuf[idx] = eyeZ
+					idbuf[idx] = nodeID
+				}
+				r8, g8, b8 := objectIDColor(nodeID)
+				setPix(img, px, py, r8, g8, b8, 255)
 				continue
 			}
 
@@ -363,24 +568,15 @@ func rasterizeTri(
 			}
 
 			if mode == ModeNormal {
-				zbuf[idx] = eyeZ
+				if !transparentPass {
+					zbuf[idx] = eyeZ
+					idbuf[idx] = nodeID
+				}
 				r := uint8(math.RoundToEven(float64((float64(n[0]*0.5) + 0.5) * 255)))
 				g := uint8(math.RoundToEven(float64((float64(n[1]*0.5) + 0.5) * 255)))
 				bl := uint8(math.RoundToEven(float64((float64(n[2]*0.5) + 0.5) * 255)))
 				setPix(img, px, py, r, g, bl, 255)
 				continue
-			}
-
-			// Sample albedo (factor * optional texture).
-			albedo := mat.baseColor
-			if mat.tex != nil {
-				u := float64(w0*a.uv[0]) + float64(w1*b.uv[0]) + float64(w2*c.uv[0])
-				v := float64(w0*a.uv[1]) + float64(w1*b.uv[1]) + float64(w2*c.uv[1])
-				ts := mat.tex.sampleLinear(u, v)
-				albedo[0] = float64(albedo[0] * ts[0])
-				albedo[1] = float64(albedo[1] * ts[1])
-				albedo[2] = float64(albedo[2] * ts[2])
-				albedo[3] = float64(albedo[3] * ts[3])
 			}
 
 			wp := mesh.Vec3{
@@ -400,7 +596,6 @@ func rasterizeTri(
 			diffScale := 1.0 - float64(mat.metallic*0.75)
 			diffLight := amb + float64(ndKey*0.88) + float64(ndFill*0.32) + float64(ndRim*0.16)
 
-			// Blinn-Phong specular weighted by metallic and roughness.
 			halfV := unitOr(mesh.Add(keyDir, viewDir), keyDir)
 			ndh := max(0.0, mesh.Dot(n, halfV))
 			rough := min(max(mat.roughness, 0.08), 1.0)
@@ -408,14 +603,12 @@ func rasterizeTri(
 			specTerm := detPow(ndh, specPow)
 			specAmt := float64(specTerm * (0.04 + float64(mat.metallic*0.75)) * (1.1 - float64(rough*0.85)))
 
-			// Specular tint shifts toward baseColor for metals.
 			var lin [3]float64
 			for ch := 0; ch < 3; ch++ {
 				specColor := (1.0 - mat.metallic) + float64(mat.metallic*albedo[ch])
 				lin[ch] = float64(float64(albedo[ch]*diffScale)*diffLight) + float64(specColor*specAmt) + mat.emissive[ch]
 			}
 
-			// Wireframe edge darkening.
 			if mode == ModeWireframe {
 				b0 := float64(w0*a.bary[0]) + float64(w1*b.bary[0]) + float64(w2*c.bary[0])
 				b1 := float64(w0*a.bary[1]) + float64(w1*b.bary[1]) + float64(w2*c.bary[1])
@@ -427,21 +620,26 @@ func rasterizeTri(
 				}
 			}
 
-			// Reinhard-like gentle highlight rolloff + sRGB encode.
-			r8 := linearToSRGB8(lin[0] / (1.0 + float64(lin[0]*0.25)))
-			g8 := linearToSRGB8(lin[1] / (1.0 + float64(lin[1]*0.25)))
-			b8 := linearToSRGB8(lin[2] / (1.0 + float64(lin[2]*0.25)))
-
-			if mat.alphaBlend && albedo[3] < 0.99 {
-				off := 4 * idx
+			// Composite in un-tonemapped scene-linear radiance; Reinhard tone-mapping
+			// is applied ONCE at final resolve (after alpha compositing and 2x2 SSAA).
+			if transparentPass {
 				al := min(max(albedo[3], 0.0), 1.0)
 				invAl := 1.0 - al
-				r8 = uint8(math.RoundToEven(float64(float64(r8)*al) + float64(float64(img.Pix[off])*invAl)))
-				g8 = uint8(math.RoundToEven(float64(float64(g8)*al) + float64(float64(img.Pix[off+1])*invAl)))
-				b8 = uint8(math.RoundToEven(float64(float64(b8)*al) + float64(float64(img.Pix[off+2])*invAl)))
+				dst := linFB[idx]
+				linFB[idx] = [3]float64{
+					float64(lin[0]*al) + float64(dst[0]*invAl),
+					float64(lin[1]*al) + float64(dst[1]*invAl),
+					float64(lin[2]*al) + float64(dst[2]*invAl),
+				}
+				// Transparent pass does NOT overwrite opaque zbuf.
+			} else {
+				linFB[idx] = lin
+				zbuf[idx] = eyeZ
+				idbuf[idx] = nodeID
+				if nrmBuf != nil {
+					nrmBuf[idx] = n
+				}
 			}
-			zbuf[idx] = eyeZ
-			setPix(img, px, py, r8, g8, b8, 255)
 		}
 	}
 }
@@ -472,6 +670,15 @@ func detPow(x, p float64) float64 {
 		res = float64(res * (1.0 + float64(frac*(x-1.0))))
 	}
 	return res
+}
+
+// tonemapToSRGB8 applies Reinhard display tone-mapping once on resolved
+// scene-linear radiance and converts deterministically to an sRGB byte.
+func tonemapToSRGB8(v float64) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	return linearToSRGB8(v / (1.0 + float64(v*0.25)))
 }
 
 // linearToSRGB8 converts a linear [0, 1] value to sRGB byte deterministically
