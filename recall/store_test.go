@@ -185,3 +185,102 @@ func TestCorkScrewDB3DDesignMemoryEndToEnd(t *testing.T) {
 		t.Fatalf("reopened shape similarity failed: hits=%d err=%v", len(reopenShapes), err)
 	}
 }
+
+// TestHonestAcceptanceVerificationP04 verifies P0.4:
+// - Closed asset with a deliberately failing .accept.gw is NEVER returned by RequireAcceptPass.
+// - Closed asset with NO .accept.gw stays "unchecked" and is NOT returned by RequireAcceptPass.
+// - Assembly-level pass does NOT mark individual parts or std templates as accept_status=pass.
+func TestHonestAcceptanceVerificationP04(t *testing.T) {
+	wsDir := t.TempDir()
+	boxGW := `greenware 1
+asset test_cube {
+  title = "Test cube"
+  root = root
+  length = m
+  angle = deg
+  up = y
+  forward = -z
+}
+material m = pbr { base = #888888 roughness = 0.5 metallic = 0 }
+part root {
+  material = m
+  box body { size = (1m, 1m, 1m) at = (0, 0.5m, 0) }
+}
+output main { file = "test_cube.glb" }
+`
+	if err := os.WriteFile(filepath.Join(wsDir, "failing.gw"), []byte(boxGW), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failAcc := `greenware 1
+accept failing {
+  of = "failing.gw"
+  outputs = [main]
+  lods = all
+  expect (bounds().size.x >= 5m, "impossible width")
+}
+`
+	if err := os.WriteFile(filepath.Join(wsDir, "failing.accept.gw"), []byte(failAcc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "unchecked.gw"), []byte(boxGW), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "passing.gw"), []byte(boxGW), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	passAcc := `greenware 1
+accept passing {
+  of = "passing.gw"
+  outputs = [main]
+  lods = all
+  expect (watertight(), "solid must be closed")
+}
+`
+	if err := os.WriteFile(filepath.Join(wsDir, "passing.accept.gw"), []byte(passAcc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(filepath.Join(t.TempDir(), "p04.csdb"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.IndexStd(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.IndexWorkspace(wsDir, true); err != nil {
+		t.Fatal(err)
+	}
+
+	prov, err := NewGreenwareContextProvider(st, 10, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hits, err := prov.RetrieveContext(context.Background(), ContextRequest{
+		Task:              "test_cube box root body",
+		RequireWatertight: true,
+		RequireAcceptPass: true,
+		TopK:              10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenPassing := false
+	for _, h := range hits {
+		if strings.Contains(h.ID, "failing.gw") {
+			t.Fatalf("failing contract asset leaked into RequireAcceptPass: %+v", h)
+		}
+		if strings.Contains(h.ID, "unchecked.gw") {
+			t.Fatalf("unchecked asset leaked into RequireAcceptPass: %+v", h)
+		}
+		if strings.HasPrefix(h.ID, "part/") || strings.HasPrefix(h.ID, "std/") {
+			t.Fatalf("unverified part/std record leaked into RequireAcceptPass: %+v", h)
+		}
+		if strings.HasPrefix(h.ID, "file/") && strings.HasSuffix(h.ID, "/passing.gw") {
+			seenPassing = true
+		}
+	}
+	if !seenPassing {
+		t.Fatalf("expected verified file/passing.gw in RequireAcceptPass results, got %+v", hits)
+	}
+}
