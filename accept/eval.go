@@ -732,6 +732,65 @@ func (ev *evaluator) call(c *ast.Call) (val, *evalErr) {
 		ev.recordCount(exprString(c), n, "triangles")
 		return uval(units.Num(float64(n))), nil
 
+	case "watertight", "boundary_edges", "non_manifold_edges", "surface_area", "volume":
+		var tris []tri
+		if len(c.Args) == 0 {
+			for _, i := range ev.sc.allVisible() {
+				tris = append(tris, ev.sc.ownTris(i)...)
+			}
+		} else {
+			args, err := bind(c, "node")
+			if err != nil {
+				return val{}, err
+			}
+			h, err := ev.handleArg(args[0], c.Func)
+			if err != nil {
+				return val{}, err
+			}
+			tris = ev.sc.ownTris(h.idx)
+		}
+		m := &mesh.Mesh{
+			Positions: make([]mesh.Vec3, 0, len(tris)*3),
+			Corners:   make([]mesh.Corner, 0, len(tris)*3),
+			Tris:      make([]mesh.Tri, 0, len(tris)),
+			Shell:     make([]int32, 0, len(tris)),
+		}
+		for _, t := range tris {
+			base := int32(len(m.Positions))
+			nrm := mesh.Normalize(mesh.Cross(mesh.Sub(t[1], t[0]), mesh.Sub(t[2], t[0])))
+			m.Positions = append(m.Positions, t[0], t[1], t[2])
+			m.Corners = append(m.Corners,
+				mesh.Corner{Pos: base, Normal: nrm},
+				mesh.Corner{Pos: base + 1, Normal: nrm},
+				mesh.Corner{Pos: base + 2, Normal: nrm},
+			)
+			m.Tris = append(m.Tris, mesh.Tri{base, base + 1, base + 2})
+			m.Shell = append(m.Shell, 0)
+		}
+		rep := mesh.AnalyzeManufacturability(m)
+		name := exprString(c)
+		switch c.Func {
+		case "watertight":
+			ev.recordBool(name, rep.Watertight)
+			ev.recordCount(name+" boundary edges", rep.BoundaryEdges, "boundary edges")
+			ev.recordCount(name+" non-manifold edges", rep.NonManifoldEdges, "non-manifold edges")
+			return uval(units.Switch(rep.Watertight)), nil
+		case "boundary_edges":
+			ev.recordCount(name, rep.BoundaryEdges, "boundary edges")
+			return uval(units.Num(float64(rep.BoundaryEdges))), nil
+		case "non_manifold_edges":
+			ev.recordCount(name, rep.NonManifoldEdges, "non-manifold edges")
+			return uval(units.Num(float64(rep.NonManifoldEdges))), nil
+		case "surface_area":
+			v := rep.SurfaceAreaM2
+			ev.record(name, fmt.Sprintf("%.6f m^2", v), &v)
+			return uval(units.Num(v)), nil
+		default:
+			v := rep.SignedVolumeM3
+			ev.record(name, fmt.Sprintf("%.6f m^3", v), &v)
+			return uval(units.Num(v)), nil
+		}
+
 	case "draw_calls":
 		if len(c.Args) != 0 {
 			return val{}, refuse("draw_calls() takes no argument")

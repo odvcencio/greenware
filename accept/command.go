@@ -13,6 +13,7 @@ import (
 	"m31labs.dev/greenware/diag"
 	"m31labs.dev/greenware/gltf"
 	"m31labs.dev/greenware/lang"
+	"m31labs.dev/greenware/render"
 	"m31labs.dev/greenware/units"
 )
 
@@ -24,12 +25,19 @@ const (
 	ExitUnavailable = 3
 )
 
-const usage = `usage: greenware accept <source.gw> <accept.gw> --glb-dir DIR [--json] [--lod0-error LEN] [--geometry-only] [--project DIR]
+const usage = `usage:
+  greenware accept <source.gw> <accept.gw> --glb-dir DIR [--json] [--lod0-error LEN] [--fail-dir DIR] [--geometry-only] [--project DIR]
+  greenware accept <accept.gw> --glb FILE [--output NAME] [--lod N] [--lod0-error LEN] [--fail-dir DIR] [--json] [--project DIR]
 
-Runs the acceptance file on the decoded GLB files that the source's output
-blocks name, in DIR, at every level. It compiles nothing.
+Runs the acceptance file on decoded GLB files. With --glb, no .gw source is
+required, so the same acceptance checks can validate models built by Blender,
+Kiln, or any external generator. It compiles nothing.
 
-  --glb-dir DIR      folder holding the GLB files (required)
+  --glb-dir DIR      folder holding the GLB files (with <source.gw>)
+  --glb FILE         single GLB file to check standalone (without <source.gw>)
+  --output NAME      output name reported in standalone --glb mode (default: first declared output or "main")
+  --lod N            LOD index reported in standalone --glb mode (default: 0)
+  --fail-dir DIR     when any check fails, write a deterministic contact-sheet PNG into DIR
   --json             write the report as JSON on stdout
   --lod0-error LEN   level 0's lod_error, such as 2.99mm, when the GLB does not record it
   --geometry-only    read the source as greenware build --geometry-only does
@@ -48,8 +56,9 @@ diagnostic in either file (including a data import or field), 3 none failed but 
 // Command implements `greenware accept`. It returns the exit status.
 func Command(args []string, stdout, stderr io.Writer) int {
 	var pos []string
-	var glbDir, lod0, projectRoot string
-	var asJSON, haveDir, geomOnly bool
+	var glbDir, glbFile, lod0, projectRoot, outName, failDir string
+	var asJSON, haveDir, haveGLB, geomOnly bool
+	standaloneLOD := 0
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		value := func(name string) (string, bool) {
@@ -77,6 +86,37 @@ func Command(args []string, stdout, stderr io.Writer) int {
 				return ExitUsage
 			}
 			glbDir, haveDir = v, true
+		case a == "--glb" || strings.HasPrefix(a, "--glb="):
+			v, ok := value("--glb")
+			if !ok {
+				fmt.Fprintf(stderr, "greenware accept: --glb needs a file\n\n%s", usage)
+				return ExitUsage
+			}
+			glbFile, haveGLB = v, true
+		case a == "--output" || strings.HasPrefix(a, "--output="):
+			v, ok := value("--output")
+			if !ok {
+				fmt.Fprintf(stderr, "greenware accept: --output needs a name\n\n%s", usage)
+				return ExitUsage
+			}
+			outName = v
+		case a == "--lod" || strings.HasPrefix(a, "--lod="):
+			v, ok := value("--lod")
+			if !ok {
+				fmt.Fprintf(stderr, "greenware accept: --lod needs an integer\n\n%s", usage)
+				return ExitUsage
+			}
+			if _, err := fmt.Sscanf(v, "%d", &standaloneLOD); err != nil || standaloneLOD < 0 {
+				fmt.Fprintf(stderr, "greenware accept: --lod %q must be a nonnegative integer\n", v)
+				return ExitUsage
+			}
+		case a == "--fail-dir" || strings.HasPrefix(a, "--fail-dir="):
+			v, ok := value("--fail-dir")
+			if !ok {
+				fmt.Fprintf(stderr, "greenware accept: --fail-dir needs a folder\n\n%s", usage)
+				return ExitUsage
+			}
+			failDir = v
 		case a == "--project" || strings.HasPrefix(a, "--project="):
 			v, ok := value("--project")
 			if !ok {
@@ -98,7 +138,17 @@ func Command(args []string, stdout, stderr io.Writer) int {
 			pos = append(pos, a)
 		}
 	}
-	if len(pos) != 2 || !haveDir {
+	if haveGLB && haveDir {
+		fmt.Fprintf(stderr, "greenware accept: --glb and --glb-dir cannot be used together\n\n%s", usage)
+		return ExitUsage
+	}
+	var srcPath, accPath string
+	switch {
+	case haveGLB && len(pos) == 1:
+		accPath = pos[0]
+	case haveDir && len(pos) == 2:
+		srcPath, accPath = pos[0], pos[1]
+	default:
 		fmt.Fprint(stderr, usage)
 		return ExitUsage
 	}
@@ -113,18 +163,21 @@ func Command(args []string, stdout, stderr io.Writer) int {
 		lod0Err = &x
 	}
 
-	srcPath, accPath := pos[0], pos[1]
-	srcText, ok := loadFile(srcPath, stderr)
-	if !ok {
-		return ExitUsage
+	var plan map[string][]stagedLevel
+	if !haveGLB {
+		srcText, ok := loadFile(srcPath, stderr)
+		if !ok {
+			return ExitUsage
+		}
+		srcAST, srcDiags := ast.LowerWith(lang.Parse(srcText), ast.Options{GeometryOnly: geomOnly})
+		if srcAST.Broken || diag.HasErrors(srcDiags) {
+			printDiags(stderr, srcPath, srcText, srcDiags)
+			return ExitUsage
+		}
+		plan = stagedFiles(srcAST)
 	}
 	accText, ok := loadFile(accPath, stderr)
 	if !ok {
-		return ExitUsage
-	}
-	srcAST, srcDiags := ast.LowerWith(lang.Parse(srcText), ast.Options{GeometryOnly: geomOnly})
-	if srcAST.Broken || diag.HasErrors(srcDiags) {
-		printDiags(stderr, srcPath, srcText, srcDiags)
 		return ExitUsage
 	}
 	var proj *ast.Project
@@ -161,12 +214,19 @@ func Command(args []string, stdout, stderr io.Writer) int {
 	}
 	defer refRoot.Close()
 	refs := &outlineRefs{fs: refRoot.FS(), loaded: make(map[string]outlineInput)}
-	plan := stagedFiles(srcAST)
 	var reports []*Report
 	exit := ExitPass
 	for _, acc := range accAST.Accepts {
-		inputs := loadInputs(acc, plan, glbDir, lod0Err)
+		var inputs Inputs
+		if haveGLB {
+			inputs = loadStandaloneInput(acc, glbFile, outName, standaloneLOD, lod0Err)
+		} else {
+			inputs = loadInputs(acc, plan, glbDir, lod0Err)
+		}
 		rep, ds := runWithReferences(acc, inputs, data, refs)
+		if failDir != "" {
+			attachFailureRenders(rep, inputs, failDir)
+		}
 		reports = append(reports, rep)
 		if !asJSON {
 			writeText(stdout, rep)
@@ -275,6 +335,85 @@ func stagedFiles(f *ast.File) map[string][]stagedLevel {
 		plan[o.Name.Name] = levels
 	}
 	return plan
+}
+
+// loadStandaloneInput decodes one GLB directly without a .gw source file.
+func loadStandaloneInput(acc *ast.Accept, glbPath, outName string, lod int, lod0 *float64) Inputs {
+	inputs := Inputs{}
+	names := []string{outName}
+	if outName == "" {
+		names = selectOutputs(acc, nil)
+		if len(names) == 0 {
+			names = []string{"main"}
+		} else {
+			names = names[:1]
+		}
+	}
+	name := names[0]
+	p := Product{File: filepath.Base(glbPath)}
+	b, err := os.ReadFile(glbPath)
+	if err != nil {
+		p.Problem = fmt.Sprintf("cannot read %s: %v", glbPath, err)
+		inputs[Key{name, lod}] = p
+		return inputs
+	}
+	doc, err := gltf.Decode(b)
+	if err != nil {
+		p.Problem = fmt.Sprintf("cannot decode %s: %v", glbPath, err)
+		inputs[Key{name, lod}] = p
+		return inputs
+	}
+	p.Doc = doc
+	switch {
+	case lod0 != nil && lod == 0:
+		p.LODError = *lod0
+	default:
+		if e, ok := recordedLODError(doc); ok && lod == 0 {
+			p.LODError = e
+		} else {
+			p.LODErrorUnknown = true
+		}
+	}
+	inputs[Key{name, lod}] = p
+	return inputs
+}
+
+func attachFailureRenders(rep *Report, inputs Inputs, failDir string) {
+	if err := os.MkdirAll(failDir, 0o755); err != nil {
+		return
+	}
+	for i := range rep.Levels {
+		lr := &rep.Levels[i]
+		failed := false
+		for _, e := range lr.Expects {
+			if e.Verdict == Fail || e.Verdict == Refused {
+				failed = true
+				break
+			}
+		}
+		if !failed {
+			continue
+		}
+		prod, ok := inputs[Key{lr.Output, lr.LOD}]
+		if !ok || prod.Doc == nil {
+			continue
+		}
+		res, err := render.RenderDocument(prod.Doc, render.Options{
+			Width:       512,
+			Height:      512,
+			View:        render.ViewSheet,
+			Mode:        render.ModeShaded,
+			ShowSockets: true,
+		})
+		if err != nil {
+			continue
+		}
+		outPath := filepath.Join(failDir, fmt.Sprintf("%s-%s-lod%d-fail.png", rep.Accept, lr.Output, lr.LOD))
+		if err := os.WriteFile(outPath, res.PNG, 0o644); err == nil {
+			lr.FailureImage = outPath
+			lr.FailureImageSHA = res.SHA256
+		}
+	}
 }
 
 // loadInputs reads and decodes the GLB of every staged level of the outputs

@@ -64,13 +64,15 @@ type ExpectReport struct {
 // LevelReport holds the expects of one output at one level. Problem is set
 // instead of Expects when the level's decoded file is not available.
 type LevelReport struct {
-	Output   string         `json:"output"`
-	LOD      int            `json:"lod"`
-	File     string         `json:"file,omitempty"`
-	LODError json.Number    `json:"lod_error,omitempty"`
-	Distance json.Number    `json:"distance,omitempty"`
-	Problem  string         `json:"problem,omitempty"`
-	Expects  []ExpectReport `json:"expects"`
+	Output           string         `json:"output"`
+	LOD              int            `json:"lod"`
+	File             string         `json:"file,omitempty"`
+	LODError         json.Number    `json:"lod_error,omitempty"`
+	Distance         json.Number    `json:"distance,omitempty"`
+	Problem          string         `json:"problem,omitempty"`
+	FailureImage     string         `json:"failure_image,omitempty"`
+	FailureImageSHA  string         `json:"failure_image_sha256,omitempty"`
+	Expects          []ExpectReport `json:"expects"`
 }
 
 // Totals counts verdicts. Missing counts levels with no usable file.

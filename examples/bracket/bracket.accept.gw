@@ -1,0 +1,16 @@
+greenware 1
+
+accept mount_bracket {
+  of = "bracket.gw"
+  outputs = [standard]
+  lods = all
+
+  expect (bounds().min.y > -2mm, "bracket rests flush on y = 0")
+  expect (bounds().max.y > 0.09m, "bearing hub and collar rise above base plate")
+  expect (watertight(), "bracket assembly is watertight and 3D-printable")
+  expect (boundary_edges() == 0, "no open boundary edges")
+  expect (non_manifold_edges() == 0, "no non-manifold edges")
+  expect (volume() > 0.0005, "solid enclosed volume above 500 cm^3")
+  expect (abs(position(socket(shaft_axis)).y - 0.100m) < 1mm, "shaft axis attachment socket at top of boss")
+  expect (abs(position(socket(base_center)).y) < 1mm, "base center mounting socket on floor plane")
+}

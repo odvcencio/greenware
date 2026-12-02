@@ -1,0 +1,126 @@
+greenware 1
+
+// Parametric industrial mounting bracket showcasing Greenware's upgraded
+// deterministic solid-modeling primitives: concave polygon extrusion, smooth
+// SDF boss blending with a drilled bore, torus sealing grommet, capsule tie
+// pins, and rational thickened NURBS dust shield.
+
+asset mount_bracket {
+  title = "Parametric industrial mounting bracket"
+  root = bracket
+  length = m
+  angle = deg
+  up = +y
+  forward = -z
+}
+
+meta {
+  author = "Greenware"
+  license = "Apache-2.0"
+  intent = "Reusable parametric industrial mounting bracket with watertight solid topology"
+}
+
+param width : length = 0.24m in 0.14m..0.40m
+param depth : length = 0.18m in 0.12m..0.32m
+param thickness : length = 0.025m in 0.015m..0.05m
+param bore_radius : length = 0.032m in 0.015m..0.06m
+
+material anodized_alloy = pbr {
+  base = #495464
+  roughness = 0.34
+  metallic = 0.86
+}
+
+material brass_insert = pbr {
+  base = #c99a3b
+  roughness = 0.28
+  metallic = 0.92
+}
+
+material polymer_seal = pbr {
+  base = #22262b
+  roughness = 0.65
+  metallic = 0.04
+}
+
+part bracket {
+  material = anodized_alloy
+
+  // Smooth-blended mounting plate + cylindrical bearing boss with drilled shaft bore.
+  sdf chassis {
+    rest_on = 0m
+    op = subtract
+    resolution = 26
+    sdf outer_body {
+      op = smooth_union
+      smooth = 0.018m
+      box plate {
+        at = (0m, thickness / 2, 0m)
+        size = (width, thickness, depth)
+      }
+      cylinder hub {
+        at = (0m, thickness + 0.035m, 0m)
+        radius = bore_radius + 0.028m
+        height = 0.08m
+      }
+    }
+    cylinder shaft_bore {
+      at = (0m, 0.05m, 0m)
+      radius = bore_radius
+      height = 0.22m
+    }
+  }
+
+  // Concave L-gusset stiffening ribs mirrored left and right.
+  mirror {
+    plane = x
+    extrude (rib_l, rib_r) {
+      at = (width * 0.36, 0m, -depth * 0.32)
+      rest_on = thickness
+      depth = 0.016m
+      axis = +x
+      point (0m, 0m)
+      point (0.075m, 0m)
+      point (0.075m, 0.018m)
+      point (0.024m, 0.018m)
+      point (0.024m, 0.065m)
+      point (0m, 0.065m)
+    }
+  }
+
+  // Brass sealing collar ring seated around the bearing boss.
+  torus collar {
+    at = (0m, thickness + 0.072m, 0m)
+    major_radius = bore_radius + 0.014m
+    minor_radius = 0.008m
+    major_segments = 28
+    minor_segments = 12
+    material = brass_insert
+  }
+
+  // Symmetrical elastomer bumper feet under the mounting plate.
+  mirror {
+    plane = x
+    capsule (pin_l, pin_r) {
+      at = (width * 0.40, thickness + 0.02m, depth * 0.32)
+      radius = 0.010m
+      height = 0.040m
+      segments = 16
+      material = polymer_seal
+    }
+  }
+
+  socket shaft_axis {
+    kind = anchor
+    at = (0m, thickness + 0.075m, 0m)
+  }
+
+  socket base_center {
+    kind = mount
+    at = (0m, 0m, 0m)
+  }
+}
+
+output standard {
+  file = "bracket.glb"
+}

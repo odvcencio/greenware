@@ -298,6 +298,77 @@ let cap_height  testdata/tools/post_a.gw:19:5
   testdata/tools/post_a.gw:42:25 in socket flag: at = (0, height + cap_height, 0)
 ```
 
+## greenware edit
+
+`greenware edit <file> [--set path=value] [--insert part=block] [--delete path] [--import path=alias] [--write] [--dry-run] [--force] [--project DIR] [--json]`
+
+Applies targeted tree-sitter edits to a `.gw` file while preserving comments and surrounding formatting. Each `--set` targets `param.<name>`, `let.<name>`, a top-level block field (`asset.*`, `meta.*`, `budget.*`, `material.<name>.*`, `output.<name>.*`), or a nested part/shape field (`part/sub/shape.field`), replacing an existing setting or inserting a new one cleanly inside the block. `--insert` appends a new shape/part/socket/template call inside a part block, `--delete` removes a named block by path, and `--import` idempotently adds a `std/` library import. The edited source is re-checked through the compiler front end before writing; use `--write` to update the file in place, `--dry-run` to preview only, `--force` to write despite errors, and `--project` to specify the project root.
+
+JSON (`greenware.edit/1`): `schema, path, ok, changed, written, edits, diff, diagnostics`.
+
+```text
+$ greenware edit testdata/tools/post_a.gw --set param.height=1.8m --dry-run
+--- testdata/tools/post_a.gw
++++ testdata/tools/post_a.gw
+@@ -11,7 +11,7 @@
+   forward = -z
+ }
+ 
+-param height : length = 1.2m in 0.5m..2m
++param height : length = 1.8m in 0.5m..2m
+ param radius : length = 0.04m in 0.02m..0.1m
+ param cap : switch = on
+ param tint : color = #aa3322 runtime { doc = "Paint colour" }
+```
+
+## greenware diff-glb
+
+`greenware diff-glb <old.glb> <new.glb> [--image FILE.png] [--view VIEW] [--width N] [--height N] [--json]`
+
+Compares two compiled GLB files across triangle/vertex/draw census, bounding boxes, sockets, bidirectional BVH Hausdorff surface distance, and a shared-camera deterministic software render diff. `--image` writes a side-by-side `[OLD | NEW | DIFF]` PNG using `--view`, `--width`, and `--height`.
+
+JSON (`greenware.diff-glb/1`): `schema, old, new, old_census, new_census, hausdorff_m, mean_surface_dist_m, visual_changed_pixels, visual_total_pixels, visual_changed_fraction, diff_image_sha256, socket_changes`.
+
+```text
+$ greenware diff-glb dist/field-beacon/amber.glb dist/field-beacon/mint.glb
+diff-glb dist/field-beacon/amber.glb -> dist/field-beacon/mint.glb
+  bytes:     52692 -> 57200 (+4508)
+  triangles: 3540 -> 6452 (+2912)
+  vertices:  2693 -> 5087 (+2394)
+  draws:     24 -> 52 (+28)
+  surface:   hausdorff 0.330000m (old->new 0.115063m, new->old 0.330000m, mean 0.060642m)
+  visual:    6811 / 65536 pixels changed (10.39%)
+...
+```
+
+## greenware fingerprint
+
+`greenware fingerprint <file.glb> [--json]`
+
+Computes a deterministic 64-dimensional pure-Go geometric shape fingerprint and watertight/manifold manufacturability report for any GLB file.
+
+JSON (`greenware.fingerprint/1`): `schema, path, bytes, fingerprint, manufacturability`.
+
+```text
+$ greenware fingerprint dist/field-beacon/amber.glb
+fingerprint dist/field-beacon/amber.glb (52692 bytes)
+  triangles:  3540 (watertight=true, boundary_edges=0, non_manifold=0)
+  size:       0.8600m x 1.1840m x 0.8600m (diag 1.6974m)
+  area/vol:   5.088819 m^2 / 0.191806 m^3 (sockets=8)
+```
+
+## greenware render
+
+`greenware render <file.glb|file.gw> [-o out.png] [--view three-quarter|front|back|left|right|side|top|bottom|sheet] [--mode shaded|normal|depth|wireframe|silhouette] [--width N] [--height N] [--clip NAME] [--time T] [--sockets] [--output NAME] [--level N] [--project DIR] [--json]`
+
+Renders a deterministic PNG preview or 2x2 contact sheet (`--view sheet`) of a compiled GLB or `.gw` source using Greenware's pure-Go CPU rasterizer with no GPU or headless browser dependency.
+
+## greenware mcp
+
+`greenware mcp`
+
+Runs a stdio JSON-RPC 2.0 Model Context Protocol server exposing `greenware_check`, `greenware_build`, `greenware_render`, `greenware_accept`, `greenware_edit`, `greenware_diff_glb`, `greenware_registry`, `greenware_fingerprint`, `greenware_sockets`, `greenware_describe`, and `greenware_explain`.
+
 ## greenware print
 
 `greenware print <file> [--output NAME] [--level N] [--scale S] [--out FILE] [--force] [--project DIR] [--json]`

@@ -300,3 +300,50 @@ func MinDistance(x, y *BVH, limit float64) Result {
 func boxVolume(b box) float64 {
 	return float64((b.hi[0]-b.lo[0])*(b.hi[1]-b.lo[1])) + float64((b.hi[2]-b.lo[2])*0.001)
 }
+
+// PointDistance returns the shortest Euclidean distance from p to any triangle
+// in the BVH, or +Inf if the BVH is empty.
+func (b *BVH) PointDistance(p Vec) float64 {
+	if len(b.nodes) == 0 {
+		return math.Inf(1)
+	}
+	pb := box{lo: p, hi: p}
+	best := math.Inf(1)
+	var rec func(idx int32)
+	rec = func(idx int32) {
+		n := &b.nodes[idx]
+		if boxDistance(pb, n.box) >= best {
+			return
+		}
+		if n.left < 0 {
+			for _, i := range b.order[n.first : n.first+n.n] {
+				if d := PointTriDistance(p, b.tris[i]); d < best {
+					best = d
+					if best == 0 {
+						return
+					}
+				}
+			}
+			return
+		}
+		dl := boxDistance(pb, b.nodes[n.left].box)
+		dr := boxDistance(pb, b.nodes[n.right].box)
+		if dl <= dr {
+			if dl < best {
+				rec(n.left)
+			}
+			if dr < best {
+				rec(n.right)
+			}
+		} else {
+			if dr < best {
+				rec(n.right)
+			}
+			if dl < best {
+				rec(n.left)
+			}
+		}
+	}
+	rec(0)
+	return best
+}

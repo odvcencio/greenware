@@ -41,16 +41,20 @@ const usage = `usage:
   greenware build <file> [--output NAME] [--out-dir DIR | -o DIR] [--max-work N] [--accept FILE] [--project DIR] [--runtime-points N] [--geometry-only] [--json]
   greenware check <file> [--project DIR] [--geometry-only] [--json]
   greenware fmt <file> [--check] [--write] [--json]
-  greenware accept <source.gw> <accept.gw> --glb-dir DIR [--json] [--project DIR]
-` + watchUsage + viewUsage + printUsage + lspUsage + toolsUsage + socketsUsage + verifyUsage + versionUsage
+  greenware accept <source.gw> <accept.gw> --glb-dir DIR [--fail-dir DIR] [--json] [--project DIR]
+  greenware accept <accept.gw> --glb FILE [--output NAME] [--lod N] [--fail-dir DIR] [--json]
+` + renderUsage + watchUsage + viewUsage + printUsage + lspUsage + mcpUsage + toolsUsage + socketsUsage + verifyUsage + versionUsage
 
 func main() {
 	args := os.Args[1:]
-	if len(args) > 0 && (args[0] == "watch" || args[0] == "view") {
+	if len(args) > 0 && (args[0] == "watch" || args[0] == "view" || args[0] == "mcp") {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		command := runWatch
-		if args[0] == "view" {
+		switch args[0] {
+		case "view":
 			command = runView
+		case "mcp":
+			command = runMCP
 		}
 		code := command(ctx, args[1:], os.Stdout, os.Stderr)
 		stop()
@@ -220,8 +224,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		allowed = map[string]bool{"check": true, "write": true, "json": true}
 	case "print":
 		return runPrint(rest, stdout, stderr)
+	case "render":
+		return runRender(rest, stdout, stderr)
 	case "lsp":
 		return runLSP(rest, stdout, stderr)
+	case "mcp":
+		return runMCP(context.Background(), rest, stdout, stderr)
 	case "accept":
 		return accept.Command(rest, stdout, stderr)
 	case "verify":
