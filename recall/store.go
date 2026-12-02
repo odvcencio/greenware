@@ -76,6 +76,7 @@ type Store struct {
 	relations      *corkscrewdb.Collection
 	repairs        *corkscrewdb.Collection
 	trajMu         sync.Mutex
+	indexMu        sync.Mutex
 }
 
 // AssemblyMatch is one winning-child assembly hit from SearchAssembliesByPartGLB.
@@ -99,18 +100,47 @@ type Relation struct {
 }
 
 // FailureRepairRecord indexes a verified failure-to-repair precedent linking an
-// assertion/witness failure to its verified `.gw` fix so Copilot & agents can
-// retrieve working repairs directly from CorkScrewDB.
+// assertion/witness failure to its verified `.gw` fix so Copilot, Studio, and
+// the parametric repair solver can retrieve project-scoped working repairs
+// idempotently from CorkScrewDB.
 type FailureRepairRecord struct {
-	ID             string `json:"id"`
-	AssetID        string `json:"asset_id"`
-	Assertion      string `json:"assertion"`
-	FailureCode    string `json:"failure_code,omitempty"`
-	WitnessSummary string `json:"witness_summary"`
-	OffendingParts string `json:"offending_parts,omitempty"`
-	RepairSummary  string `json:"repair_summary"`
-	RepairPatch    string `json:"repair_patch"`
-	VerifiedPass   bool   `json:"verified_pass"`
+	ID                 string  `json:"id"`
+	ProjectID          string  `json:"project_id,omitempty"`
+	AssetID            string  `json:"asset_id"`
+	AssetPath          string  `json:"asset_path,omitempty"`
+	AssertionID        string  `json:"assertion_id,omitempty"`
+	Assertion          string  `json:"assertion"`
+	FailureCode        string  `json:"failure_code,omitempty"`
+	WitnessSummary     string  `json:"witness_summary"`
+	OffendingParts     string  `json:"offending_parts,omitempty"`
+	ParamName          string  `json:"param_name,omitempty"`
+	OldValue           float64 `json:"old_value,omitempty"`
+	NewValue           float64 `json:"new_value,omitempty"`
+	Unit               string  `json:"unit,omitempty"`
+	BeforeMeasured     float64 `json:"before_measured,omitempty"`
+	AfterMeasured      float64 `json:"after_measured,omitempty"`
+	Threshold          float64 `json:"threshold,omitempty"`
+	BaseSourceSHA      string  `json:"base_source_sha,omitempty"`
+	AcceptSHA          string  `json:"accept_sha,omitempty"`
+	DependencyDigest   string  `json:"dependency_digest,omitempty"`
+	CandidateSourceSHA string  `json:"candidate_source_sha,omitempty"`
+	ProductMatrixJSON  string  `json:"product_matrix_json,omitempty"`
+	RepairSummary      string  `json:"repair_summary"`
+	RepairPatch        string  `json:"repair_patch"`
+	VerifiedPass       bool    `json:"verified_pass"`
+}
+
+// RepairSearchOptions configures project-scoped, self-excluding repair recall.
+type RepairSearchOptions struct {
+	Query           string
+	ProjectID       string
+	Assertion       string
+	AssertionID     string
+	ParamName       string
+	VerifiedOnly    bool
+	ExcludeAssetIDs []string
+	ExcludeSHAs     []string
+	Limit           int
 }
 
 // Hit is one ranked recall result returned from any collection.
@@ -201,6 +231,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	shapes := db.Collection(CollectionShapes,
 		corkscrewdb.WithBitWidth(4),
 		corkscrewdb.WithQuantizerSeed(19),
+		corkscrewdb.WithRerank(16),
 	)
 	// Dedicated local flat quantized_only multi-vector collection for assembly -> part recall.
 	assemblyShapes := db.Collection(CollectionAssemblyShapes,
@@ -440,6 +471,9 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 
 	var compBatch []corkscrewdb.BatchEntry
 
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+
 	// Load prior completed-scan manifest for this canonical workspace root so
 	// unchanged files skip redundant recompilation and deleted files are
 	// tombstoned ONLY after a clean completed scan with zero walk/write errors.
@@ -450,6 +484,7 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 		FileHashes map[string]string   `json:"file_hashes"` // rel -> full dependency closure hash
 		FileCompID map[string][]string `json:"file_comp_ids"`
 		FileShape  map[string]string   `json:"file_shape_id"`
+		FileRefs   map[string][]string `json:"file_refs,omitempty"` // rel -> accept reference files (outline masks)
 	}
 	prevMan := workspaceManifest{
 		ProjectID:  projID,
@@ -457,9 +492,13 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 		FileHashes: map[string]string{},
 		FileCompID: map[string][]string{},
 		FileShape:  map[string]string{},
+		FileRefs:   map[string][]string{},
 	}
 	if rawMan, merr := os.ReadFile(manifestPath); merr == nil {
 		_ = json.Unmarshal(rawMan, &prevMan)
+	}
+	if prevMan.FileRefs == nil {
+		prevMan.FileRefs = map[string][]string{}
 	}
 	nextMan := workspaceManifest{
 		ProjectID:  projID,
@@ -467,6 +506,7 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 		FileHashes: map[string]string{},
 		FileCompID: map[string][]string{},
 		FileShape:  map[string]string{},
+		FileRefs:   map[string][]string{},
 	}
 	scanClean := !walkHadErrors
 
@@ -486,28 +526,29 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 		proj, _ := ast.OpenProject(p, "")
 		f, ds := ast.LowerWith(lang.Parse(src), ast.Options{Project: proj})
 
-		// Compute full dependency-closure hash: source + compiler version +
-		// sibling .accept.gw + resolved imports + external mesh dependencies.
+		// Compute full transitive dependency-closure hash: source + compiler
+		// version + sibling .accept.gw + transitive local imports + external
+		// meshes + previously recorded acceptance external reference images.
 		accPath := strings.TrimSuffix(p, ".gw") + ".accept.gw"
 		accBytes, accErr := os.ReadFile(accPath)
-		depHasher := sha256.New()
-		fmt.Fprintf(depHasher, "v=%s\ngen=%s\nproj=%s\ncompile=%v\nsrc=%s\n",
-			EvidenceVersion, compiler.Generator, projID, compileGW, sha256Hex(src))
+		var accForHash []byte
 		if accErr == nil {
-			fmt.Fprintf(depHasher, "accept=%s\n", sha256Hex(accBytes))
+			accForHash = accBytes
 		}
-		if f != nil {
-			hashFileDeps(depHasher, f, p, proj)
-		}
-		depHash := hex.EncodeToString(depHasher.Sum(nil))
-		if prevHash, ok := prevMan.FileHashes[rel]; ok && prevHash == depHash && len(prevMan.FileCompID[rel]) > 0 {
-			nextMan.FileHashes[rel] = depHash
+		preHash := computeWorkspaceDepHash(projID, compileGW, p, src, accPath, accForHash, prevMan.FileRefs[rel], nil)
+		if prevHash, ok := prevMan.FileHashes[rel]; ok && prevHash == preHash && len(prevMan.FileCompID[rel]) > 0 {
+			nextMan.FileHashes[rel] = preHash
 			nextMan.FileCompID[rel] = prevMan.FileCompID[rel]
 			if sid := prevMan.FileShape[rel]; sid != "" {
 				nextMan.FileShape[rel] = sid
 			}
+			if refs := prevMan.FileRefs[rel]; len(refs) > 0 {
+				nextMan.FileRefs[rel] = refs
+			}
 			continue
 		}
+		depHash := preHash
+		var evalRefPaths []string
 
 		if f == nil || f.Broken {
 			continue
@@ -546,30 +587,26 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 					hasSocket = strconv.FormatBool(fpRep.Fingerprint.Sockets > 0)
 
 					// Evaluate ALL compiled outputs & LODs against the EXACT hashed
-					// sibling .accept.gw bytes using accept.MakeProduct so level-0
-					// lod_error matches standalone acceptance 100%!
+					// sibling .accept.gw bytes using tools.BuildAcceptInputs so GLB
+					// decode failures become explicit failed products (never dropped!).
 					if accErr == nil {
 						acceptContractSHA = sha256Hex(accBytes)
-						accInputs := accept.Inputs{}
-						for _, op := range prod.Outputs {
-							for _, of := range op.Files {
-								doc, derr := gltf.Decode(of.GLB)
-								if derr != nil {
-									continue
-								}
-								ap := accept.MakeProduct(of.Name, doc, of.Level, of.MaxError)
-								accInputs[accept.Key{Output: op.Name, LOD: of.Level}] = ap
-							}
-						}
-						rep, code, eerr := accept.EvaluateGLBSetWithText(accPath, accBytes, accInputs, prod.Outputs[0].Name)
+						accInputs, defOut, _ := tools.BuildAcceptInputs(prod)
+						rep, code, eerr := accept.EvaluateGLBSetWithText(accPath, accBytes, accInputs, defOut)
 						if eerr != nil || rep == nil {
 							acceptStatus = "refused"
 						} else {
+							for _, ri := range rep.ReferenceInputs {
+								evalRefPaths = append(evalRefPaths, ri.Path)
+							}
+							depHash = computeWorkspaceDepHash(projID, compileGW, p, src, accPath, accBytes, evalRefPaths, rep)
+							// Classify refused/missing/unavailable BEFORE ExitFail because
+							// Report.ExitCode groups fail, refused, and missing under ExitFail.
 							switch {
-							case code == accept.ExitFail || rep.Totals.Fail > 0:
-								acceptStatus = "fail"
 							case rep.Totals.Refused > 0 || rep.Totals.Missing > 0 || rep.Totals.Unavailable > 0 || code == accept.ExitUnavailable:
 								acceptStatus = "refused"
+							case rep.Totals.Fail > 0 || code == accept.ExitFail:
+								acceptStatus = "fail"
 							case code == accept.ExitPass && rep.Totals.Pass > 0:
 								acceptStatus = "pass"
 							default:
@@ -746,6 +783,10 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 		}
 		nextMan.FileHashes[rel] = depHash
 		nextMan.FileCompID[rel] = compIDs
+		if len(evalRefPaths) > 0 {
+			sort.Strings(evalRefPaths)
+			nextMan.FileRefs[rel] = evalRefPaths
+		}
 	}
 
 	if len(compBatch) > 0 {
@@ -795,7 +836,8 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 
 	// Only after a CLEAN completed scan with zero walk/write failures, tombstone
 	// vanished components & shapes (both .gw and standalone .glb) and publish the
-	// new manifest atomically!
+	// new manifest atomically via unique temp + Sync + Rename!
+	var pubErr error
 	if scanClean {
 		for oldRel, oldIDs := range prevMan.FileCompID {
 			curSet := map[string]bool{}
@@ -806,6 +848,9 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 				if !curSet[oldID] {
 					if derr := s.components.Delete(oldID); derr != nil {
 						scanClean = false
+						if pubErr == nil {
+							pubErr = fmt.Errorf("recall: delete stale component %s: %w", oldID, derr)
+						}
 					}
 				}
 			}
@@ -814,25 +859,55 @@ func (s *Store) IndexWorkspace(dir string, compileGW bool) (IndexStats, error) {
 			if oldShape != "" && nextMan.FileShape[oldRel] != oldShape {
 				if derr := s.shapes.Delete(oldShape); derr != nil {
 					scanClean = false
+					if pubErr == nil {
+						pubErr = fmt.Errorf("recall: delete stale shape %s: %w", oldShape, derr)
+					}
 				}
-				_ = s.assemblyShapes.Delete(oldShape)
+				if derr := s.assemblyShapes.Delete(oldShape); derr != nil && !strings.Contains(strings.ToLower(derr.Error()), "not found") {
+					scanClean = false
+					if pubErr == nil {
+						pubErr = fmt.Errorf("recall: delete stale assembly shape %s: %w", oldShape, derr)
+					}
+				}
 			}
 		}
 		if scanClean {
-			if raw, err := json.MarshalIndent(nextMan, "", "  "); err == nil {
-				tmpPath := manifestPath + ".tmp"
-				if werr := os.WriteFile(tmpPath, raw, 0o644); werr == nil {
-					_ = os.Rename(tmpPath, manifestPath)
-				}
+			raw, merr := json.MarshalIndent(nextMan, "", "  ")
+			if merr != nil {
+				return stats, fmt.Errorf("recall: marshal workspace manifest: %w", merr)
+			}
+			tmpFile, terr := os.CreateTemp(filepath.Dir(manifestPath), ".workspace_manifest_*.tmp")
+			if terr != nil {
+				return stats, fmt.Errorf("recall: create temp workspace manifest: %w", terr)
+			}
+			tmpPath := tmpFile.Name()
+			if _, werr := tmpFile.Write(raw); werr != nil {
+				_ = tmpFile.Close()
+				_ = os.Remove(tmpPath)
+				return stats, fmt.Errorf("recall: write workspace manifest: %w", werr)
+			}
+			if serr := tmpFile.Sync(); serr != nil {
+				_ = tmpFile.Close()
+				_ = os.Remove(tmpPath)
+				return stats, fmt.Errorf("recall: sync workspace manifest: %w", serr)
+			}
+			if cerr := tmpFile.Close(); cerr != nil {
+				_ = os.Remove(tmpPath)
+				return stats, fmt.Errorf("recall: close workspace manifest: %w", cerr)
+			}
+			if rerr := os.Rename(tmpPath, manifestPath); rerr != nil {
+				_ = os.Remove(tmpPath)
+				return stats, fmt.Errorf("recall: publish workspace manifest: %w", rerr)
 			}
 		}
 	}
 
-	return stats, nil
+	return stats, pubErr
 }
 
 // IndexGLBBytes decodes a GLB, extracts its deterministic 64D geometric shape
 // fingerprint and manufacturability metrics, and stores it in `shapes`.
+// Volume metadata is indexed ONLY when mfg.ValidVolume holds.
 func (s *Store) IndexGLBBytes(id string, glb []byte, extraMeta map[string]string) error {
 	doc, err := gltf.Decode(glb)
 	if err != nil {
@@ -853,6 +928,8 @@ func (s *Store) IndexGLBBytes(id string, glb []byte, extraMeta map[string]string
 		"sha256":            glbDigest,
 		"glb_sha256":        glbDigest,
 		"watertight":        strconv.FormatBool(mfg.Watertight),
+		"valid_solid":       strconv.FormatBool(mfg.ValidSolid),
+		"valid_volume":      strconv.FormatBool(mfg.ValidVolume),
 		"triangles":         strconv.Itoa(mfg.TriangleCount),
 		"triangles_sort":    EncodeSortableMetric(float64(mfg.TriangleCount)),
 		"triangles_bucket":  bucketTriangles(mfg.TriangleCount),
@@ -865,16 +942,20 @@ func (s *Store) IndexGLBBytes(id string, glb []byte, extraMeta map[string]string
 		"size_y_sort":       EncodeSortableMetric(fp.Size[1]),
 		"size_z_sort":       EncodeSortableMetric(fp.Size[2]),
 		"diagonal_sort":     EncodeSortableMetric(fp.Diagonal),
-		"volume_m3":         fmt.Sprintf("%.6f", mfg.SignedVolumeM3),
-		"volume_sort":       EncodeSortableMetric(mfg.SignedVolumeM3),
+	}
+	volSummary := "vol=undefined"
+	if mfg.ValidVolume {
+		meta["volume_m3"] = fmt.Sprintf("%.6f", mfg.SignedVolumeM3)
+		meta["volume_sort"] = EncodeSortableMetric(mfg.SignedVolumeM3)
+		volSummary = fmt.Sprintf("vol=%.5fm3", mfg.SignedVolumeM3)
 	}
 	for k, v := range extraMeta {
 		if v != "" {
 			meta[k] = v
 		}
 	}
-	summary := fmt.Sprintf("glb %s tris=%d watertight=%v size=%.3fx%.3fx%.3fm vol=%.5fm3 sockets=%d",
-		id, mfg.TriangleCount, mfg.Watertight, fp.Size[0], fp.Size[1], fp.Size[2], mfg.SignedVolumeM3, len(socks))
+	summary := fmt.Sprintf("glb %s tris=%d watertight=%v valid_vol=%v size=%.3fx%.3fx%.3fm %s sockets=%d",
+		id, mfg.TriangleCount, mfg.Watertight, mfg.ValidVolume, fp.Size[0], fp.Size[1], fp.Size[2], volSummary, len(socks))
 	return s.shapes.PutVector(id, fp.Vector[:],
 		corkscrewdb.WithText(summary),
 		corkscrewdb.WithMetadata(meta),
@@ -950,18 +1031,28 @@ func (s *Store) IndexAssemblyParts(assemblyID string, glb []byte, meta map[strin
 			ID:     "root",
 			Vector: vec,
 			Text:   fmt.Sprintf("root tris=%d", fpRep.Fingerprint.Triangles),
+			Metadata: map[string]string{
+				"descriptor_schema": geom.FingerprintSchemaV2,
+			},
 		}}
 	}
+	parentMeta := make(map[string]string, len(meta)+1)
+	for k, v := range meta {
+		parentMeta[k] = v
+	}
+	parentMeta["descriptor_schema"] = geom.FingerprintSchemaV2
 	return s.assemblyShapes.PutMultiVector(assemblyID, corkscrewdb.MultiVectorEntry{
 		Text:     fmt.Sprintf("assembly %s parts=%d tris=%d", assemblyID, len(children), fpRep.Fingerprint.Triangles),
-		Metadata: meta,
+		Metadata: parentMeta,
 		Children: children,
 	})
 }
 
 // SearchAssembliesByPartGLB retrieves assemblies in `assembly_shapes` containing
 // a part geometrically matching partGLB using CorkScrewDB SearchParentsVector.
-func (s *Store) SearchAssembliesByPartGLB(partGLB []byte, k int) ([]AssemblyMatch, error) {
+// Enforces descriptor_schema == greenware.fingerprint/2 and optional metadata
+// filters (such as project_id) to guarantee schema and project isolation.
+func (s *Store) SearchAssembliesByPartGLB(partGLB []byte, k int, filters ...corkscrewdb.FilterOption) ([]AssemblyMatch, error) {
 	if k <= 0 {
 		k = 8
 	}
@@ -975,13 +1066,19 @@ func (s *Store) SearchAssembliesByPartGLB(partGLB []byte, k int) ([]AssemblyMatc
 	}
 	socks, _ := socket.FromDocument(doc)
 	fp := geom.FingerprintMesh(m, len(socks))
-	res, err := s.assemblyShapes.SearchParentsVector(fp.Vector[:], k)
+	allFilters := make([]corkscrewdb.FilterOption, 0, len(filters)+1)
+	allFilters = append(allFilters, corkscrewdb.Filter("descriptor_schema", geom.FingerprintSchemaV2))
+	allFilters = append(allFilters, filters...)
+	res, err := s.assemblyShapes.SearchParentsVector(fp.Vector[:], k, corkscrewdb.WithParentFilters(allFilters...))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]AssemblyMatch, len(res))
-	for i, r := range res {
-		out[i] = AssemblyMatch{
+	out := make([]AssemblyMatch, 0, len(res))
+	for _, r := range res {
+		if r.Metadata["descriptor_schema"] != geom.FingerprintSchemaV2 {
+			continue
+		}
+		out = append(out, AssemblyMatch{
 			AssemblyID:    r.ID,
 			Score:         r.Score,
 			Text:          r.Text,
@@ -989,7 +1086,7 @@ func (s *Store) SearchAssembliesByPartGLB(partGLB []byte, k int) ([]AssemblyMatc
 			WinningPartID: r.ChildID,
 			PartScore:     r.ChildScore,
 			PartMetadata:  r.ChildMetadata,
-		}
+		})
 	}
 	return out, nil
 }
@@ -1054,41 +1151,76 @@ func (s *Store) QueryRelations(subject, predicate, object string, k int) ([]Rela
 	return out, nil
 }
 
-// RecordFailureRepair indexes a failure-to-repair precedent in `repairs` and
-// links it to the asset via a `fixed_by` relation.
+// RecordFailureRepair indexes a failure-to-repair precedent in `repairs` using
+// a project-scoped, content-derived idempotent ID so retrying a checked apply
+// never creates duplicate precedents, and links it to the asset via `fixed_by`.
 func (s *Store) RecordFailureRepair(rec FailureRepairRecord) error {
 	if strings.TrimSpace(rec.Assertion) == "" || strings.TrimSpace(rec.RepairSummary) == "" {
 		return fmt.Errorf("recall: failure repair requires assertion and repair_summary")
 	}
 	id := rec.ID
 	if id == "" {
-		id = "repair/" + sha256Hex([]byte(rec.AssetID+"|"+rec.Assertion+"|"+rec.RepairSummary))[:16]
+		scope := rec.ProjectID
+		if scope == "" {
+			scope = "global"
+		}
+		assetKey := rec.AssetPath
+		if assetKey == "" {
+			assetKey = rec.AssetID
+		}
+		assertKey := rec.AssertionID
+		if assertKey == "" {
+			assertKey = rec.Assertion
+		}
+		var keyMaterial string
+		if rec.BaseSourceSHA != "" && rec.CandidateSourceSHA != "" {
+			keyMaterial = scope + "|" + assetKey + "|" + assertKey + "|" + rec.BaseSourceSHA + "|" + rec.CandidateSourceSHA + "|" + rec.AcceptSHA
+		} else {
+			keyMaterial = scope + "|" + assetKey + "|" + assertKey + "|" + rec.RepairSummary
+		}
+		id = "repair/" + scope + "/" + sha256Hex([]byte(keyMaterial))[:16]
 	}
 	rec.ID = id
-	txt := fmt.Sprintf("assertion: %s\nfailure_code: %s\nwitness: %s\nparts: %s\nrepair: %s\npatch:\n%s",
-		rec.Assertion, rec.FailureCode, rec.WitnessSummary, rec.OffendingParts, rec.RepairSummary, rec.RepairPatch)
+	txt := fmt.Sprintf("assertion: %s\nassertion_id: %s\nfailure_code: %s\nparam: %s\nwitness: %s\nparts: %s\nrepair: %s\npatch:\n%s",
+		rec.Assertion, rec.AssertionID, rec.FailureCode, rec.ParamName, rec.WitnessSummary, rec.OffendingParts, rec.RepairSummary, rec.RepairPatch)
 	payload, _ := json.Marshal(rec)
+	meta := map[string]string{
+		"project_id":           rec.ProjectID,
+		"asset_id":             rec.AssetID,
+		"asset_path":           rec.AssetPath,
+		"assertion":            rec.Assertion,
+		"assertion_id":         rec.AssertionID,
+		"param_name":           rec.ParamName,
+		"failure_code":         rec.FailureCode,
+		"base_source_sha":      rec.BaseSourceSHA,
+		"accept_sha":           rec.AcceptSHA,
+		"dependency_digest":    rec.DependencyDigest,
+		"candidate_source_sha": rec.CandidateSourceSHA,
+		"verified_pass":        strconv.FormatBool(rec.VerifiedPass),
+		"evidence_version":     EvidenceVersion,
+		"record_json":          string(payload),
+	}
 	err := s.repairs.Put(id, corkscrewdb.Entry{
-		Text:   txt,
-		Sparse: SparseEncode(txt),
-		Metadata: map[string]string{
-			"asset_id":         rec.AssetID,
-			"assertion":        rec.Assertion,
-			"failure_code":     rec.FailureCode,
-			"verified_pass":    strconv.FormatBool(rec.VerifiedPass),
-			"evidence_version": EvidenceVersion,
-			"record_json":      string(payload),
-		},
+		Text:     txt,
+		Sparse:   SparseEncode(txt),
+		Metadata: meta,
 	})
 	if err != nil {
 		return err
 	}
 	if rec.AssetID != "" {
+		subj := rec.AssetID
+		if rec.ProjectID != "" {
+			subj = rec.ProjectID + "/" + rec.AssetID
+		}
 		_ = s.PutRelation(Relation{
-			Subject:   rec.AssetID,
+			Subject:   subj,
 			Predicate: "fixed_by",
 			Object:    id,
-			Metadata:  map[string]string{"assertion": rec.Assertion},
+			Metadata: map[string]string{
+				"project_id": rec.ProjectID,
+				"assertion":  rec.Assertion,
+			},
 		})
 	}
 	return nil
@@ -1097,32 +1229,120 @@ func (s *Store) RecordFailureRepair(rec FailureRepairRecord) error {
 // SearchRepairs queries CorkScrewDB for verified failure-to-repair precedents
 // matching a geometric witness or assertion failure.
 func (s *Store) SearchRepairs(query string, assertion string, verifiedOnly bool, k int) ([]FailureRepairRecord, error) {
+	return s.SearchRepairsScoped(RepairSearchOptions{
+		Query:        query,
+		Assertion:    assertion,
+		VerifiedOnly: verifiedOnly,
+		Limit:        k,
+	})
+}
+
+// SearchRepairsScoped queries CorkScrewDB for failure-to-repair precedents with
+// strict project isolation, optional assertion/parameter filtering, and self-exclusion.
+func (s *Store) SearchRepairsScoped(opts RepairSearchOptions) ([]FailureRepairRecord, error) {
+	k := opts.Limit
 	if k <= 0 {
 		k = 5
 	}
 	var filters []corkscrewdb.FilterOption
-	if assertion != "" {
-		filters = append(filters, corkscrewdb.Filter("assertion", assertion))
+	if opts.ProjectID != "" {
+		filters = append(filters, corkscrewdb.Filter("project_id", opts.ProjectID))
 	}
-	if verifiedOnly {
+	if opts.Assertion != "" {
+		filters = append(filters, corkscrewdb.Filter("assertion", opts.Assertion))
+	}
+	if opts.AssertionID != "" {
+		filters = append(filters, corkscrewdb.Filter("assertion_id", opts.AssertionID))
+	}
+	if opts.ParamName != "" {
+		filters = append(filters, corkscrewdb.Filter("param_name", opts.ParamName))
+	}
+	if opts.VerifiedOnly {
 		filters = append(filters, corkscrewdb.Filter("verified_pass", "true"))
 	}
+	fetchK := k
+	if len(opts.ExcludeAssetIDs) > 0 || len(opts.ExcludeSHAs) > 0 {
+		fetchK = k + 8
+	}
+	q := strings.TrimSpace(opts.Query)
+	if q == "" {
+		q = strings.TrimSpace(opts.Assertion + " " + opts.ParamName)
+	}
+	if q == "" {
+		q = "repair"
+	}
 	res, err := s.repairs.SearchMulti(corkscrewdb.MultiQuery{
-		Text:    query,
-		Sparse:  SparseEncode(query),
+		Text:    q,
+		Sparse:  SparseEncode(q),
 		Filters: filters,
-	}, k)
+	}, fetchK)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]FailureRepairRecord, 0, len(res))
+	exclAsset := map[string]bool{}
+	for _, a := range opts.ExcludeAssetIDs {
+		if a != "" {
+			exclAsset[strings.ToLower(a)] = true
+		}
+	}
+	exclSHA := map[string]bool{}
+	for _, sh := range opts.ExcludeSHAs {
+		if sh != "" {
+			exclSHA[strings.ToLower(sh)] = true
+		}
+	}
+	out := make([]FailureRepairRecord, 0, k)
 	for _, r := range res {
 		var rec FailureRepairRecord
 		if raw := r.Metadata["record_json"]; raw != "" && json.Unmarshal([]byte(raw), &rec) == nil {
+			if opts.ProjectID != "" && rec.ProjectID != opts.ProjectID {
+				continue
+			}
+			if exclAsset[strings.ToLower(rec.AssetID)] {
+				continue
+			}
+			if exclSHA[strings.ToLower(rec.BaseSourceSHA)] || exclSHA[strings.ToLower(rec.CandidateSourceSHA)] {
+				continue
+			}
 			out = append(out, rec)
+			if len(out) >= k {
+				break
+			}
 		}
 	}
 	return out, nil
+}
+
+// SuggestRepairPriors returns verified historical parameter values from Recall
+// within the same project matching (assertion, query, paramName) so the witness-
+// guided parametric repair solver can prioritize proven candidates.
+func (s *Store) SuggestRepairPriors(projectID, assertion, query, paramName string, k int) ([]float64, []FailureRepairRecord, error) {
+	if s == nil || projectID == "" {
+		return nil, nil, nil
+	}
+	recs, err := s.SearchRepairsScoped(RepairSearchOptions{
+		Query:        query,
+		ProjectID:    projectID,
+		Assertion:    assertion,
+		ParamName:    paramName,
+		VerifiedOnly: true,
+		Limit:        k,
+	})
+	if err != nil || len(recs) == 0 {
+		return nil, recs, err
+	}
+	seen := map[int64]bool{}
+	var vals []float64
+	for _, r := range recs {
+		if r.ParamName != "" && (paramName == "" || r.ParamName == paramName) {
+			q := int64(math.RoundToEven(float64(r.NewValue * 1e9)))
+			if !seen[q] {
+				seen[q] = true
+				vals = append(vals, r.NewValue)
+			}
+		}
+	}
+	return vals, recs, nil
 }
 
 // Search runs 3-channel hybrid Dense + Sparse + native code-aware BM25F recall
@@ -1330,83 +1550,35 @@ func truncateText(s string, maxBytes int) string {
 	return truncateUTF8(s, maxBytes) + "\n// ... truncated ..."
 }
 
-// hashFileDeps folds all resolved imports and external mesh files referenced by
-// f into h so a dependency-only change always invalidates cached workspace index entries.
-func hashFileDeps(h interface{ Write([]byte) (int, error) }, f *ast.File, filePath string, proj *ast.Project) {
-	if f == nil {
-		return
-	}
-	var imPaths []string
-	for _, im := range f.Imports {
-		imPaths = append(imPaths, im.Path)
-	}
-	sort.Strings(imPaths)
-	for _, imp := range imPaths {
-		if d, ok := std.Digest(imp); ok {
-			fmt.Fprintf(h, "std:%s=%s\n", imp, d)
-			continue
-		}
-		if proj != nil && proj.FS != nil {
-			cand := strings.TrimSuffix(imp, ".gw") + ".gw"
-			if b, err := fs.ReadFile(proj.FS, cand); err == nil {
-				fmt.Fprintf(h, "imp:%s=%s\n", imp, sha256Hex(b))
-				continue
+// computeWorkspaceDepHash computes a full transitive closure digest covering
+// EvidenceVersion, compiler.Generator, projID, source, transitive imports,
+// external mesh assets, sibling `.accept.gw`, acceptance data packages, and
+// external acceptance reference files (outline masks + .view.json cameras).
+func computeWorkspaceDepHash(projID string, compileGW bool, filePath string, src []byte, accPath string, accBytes []byte, knownRefPaths []string, rep *accept.Report) string {
+	closure := tools.HashSourceClosure(filePath, src, "", accPath, accBytes, rep)
+	h := sha256.New()
+	fmt.Fprintf(h, "v=%s\ngen=%s\nproj=%s\ncompile=%v\nclosure=%s\n",
+		EvidenceVersion, compiler.Generator, projID, compileGW, closure)
+	if len(knownRefPaths) > 0 && accPath != "" {
+		sorted := append([]string(nil), knownRefPaths...)
+		sort.Strings(sorted)
+		accDir := filepath.Dir(accPath)
+		for _, rp := range sorted {
+			maskPath := filepath.Join(accDir, rp)
+			if b, err := os.ReadFile(maskPath); err == nil {
+				fmt.Fprintf(h, "refmask:%s=%s\n", rp, sha256Hex(b))
+			} else {
+				fmt.Fprintf(h, "refmask:%s=ERR:%s\n", rp, err.Error())
 			}
-		}
-		relPath := filepath.Join(filepath.Dir(filePath), strings.TrimSuffix(imp, ".gw")+".gw")
-		if b, err := os.ReadFile(relPath); err == nil {
-			fmt.Fprintf(h, "imp:%s=%s\n", imp, sha256Hex(b))
-		}
-	}
-	// Hash external `mesh` file dependencies declared in any part/shape/when/mirror/array.
-	var meshFiles []string
-	var walkItems func(items []ast.Item)
-	walkItems = func(items []ast.Item) {
-		for _, it := range items {
-			switch x := it.(type) {
-			case *ast.Shape:
-				if x.Kind == "mesh" {
-					if fsSetting := ast.FindSetting(x.Settings, "file"); fsSetting != nil {
-						if sl, ok := fsSetting.Value.(*ast.StringLit); ok && sl.Value != "" {
-							meshFiles = append(meshFiles, sl.Value)
-						}
-					}
-				}
-				walkItems(x.Items)
-			case *ast.Part:
-				walkItems(x.Items)
-			case *ast.Array:
-				walkItems(x.Items)
-			case *ast.Mirror:
-				walkItems(x.Items)
-			case *ast.When:
-				walkItems(x.Then)
-				walkItems(x.Else)
+			viewPath := maskPath + ".view.json"
+			if b, err := os.ReadFile(viewPath); err == nil {
+				fmt.Fprintf(h, "refview:%s=%s\n", rp, sha256Hex(b))
+			} else {
+				fmt.Fprintf(h, "refview:%s=ERR:%s\n", rp, err.Error())
 			}
 		}
 	}
-	for _, pt := range f.Parts {
-		walkItems(pt.Items)
-	}
-	for _, tpl := range f.Templates {
-		walkItems(tpl.Items)
-	}
-	sort.Strings(meshFiles)
-	for _, mf := range meshFiles {
-		var data []byte
-		var err error
-		if proj != nil && proj.FS != nil {
-			cleaned := filepath.ToSlash(filepath.Clean(filepath.Join(proj.Dir, mf)))
-			data, err = fs.ReadFile(proj.FS, cleaned)
-		} else {
-			data, err = os.ReadFile(filepath.Join(filepath.Dir(filePath), mf))
-		}
-		if err == nil {
-			fmt.Fprintf(h, "mesh:%s=%s\n", mf, sha256Hex(data))
-		} else {
-			fmt.Fprintf(h, "mesh:%s=MISSING\n", mf)
-		}
-	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func sha256Hex(b []byte) string {

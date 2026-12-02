@@ -14,6 +14,8 @@ import (
 type ContextRequest struct {
 	Task              string
 	FilePath          string
+	ProjectID         string // optional project isolation scope for private workspace entries
+	IncludeShared     bool   // when ProjectID is set, also allow explicit shared std/registry entries
 	Kind              string // optional filter: "asset", "part", "template", "material", "painter", "schema", "std"
 	Source            string // optional filter: "std", "registry", "workspace"
 	RequireWatertight bool
@@ -83,6 +85,9 @@ func (p *GreenwareContextProvider) RetrieveContext(ctx context.Context, req Cont
 	}
 
 	var filters []corkscrewdb.FilterOption
+	if req.ProjectID != "" && !req.IncludeShared {
+		filters = append(filters, corkscrewdb.Filter("project_id", req.ProjectID))
+	}
 	if req.Kind != "" {
 		filters = append(filters, corkscrewdb.Filter("kind", req.Kind))
 	}
@@ -109,9 +114,9 @@ func (p *GreenwareContextProvider) RetrieveContext(ctx context.Context, req Cont
 	}
 
 	fetchK := k
-	hasExclusions := len(req.ExcludeIDs) > 0 || len(req.ExcludeSHAs) > 0 || len(req.ExcludeAssets) > 0
+	hasExclusions := len(req.ExcludeIDs) > 0 || len(req.ExcludeSHAs) > 0 || len(req.ExcludeAssets) > 0 || (req.ProjectID != "" && req.IncludeShared)
 	if hasExclusions {
-		fetchK = k + 8
+		fetchK = k + 12
 	}
 	rawHits, err := p.store.Search(query, fetchK, filters...)
 	if err != nil {
@@ -138,6 +143,14 @@ func (p *GreenwareContextProvider) RetrieveContext(ctx context.Context, req Cont
 	}
 	hits := make([]Hit, 0, k)
 	for _, h := range rawHits {
+		if req.ProjectID != "" {
+			hp := h.Metadata["project_id"]
+			src := h.Metadata["source"]
+			isShared := src == "std" || src == "registry"
+			if hp != req.ProjectID && !(req.IncludeShared && isShared) {
+				continue
+			}
+		}
 		if exclID[h.ID] {
 			continue
 		}
