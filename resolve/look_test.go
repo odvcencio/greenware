@@ -209,8 +209,8 @@ func TestLibraryIsOrdinarySource(t *testing.T) {
 		if !ok || diag.HasErrors(ds) {
 			t.Fatalf("%s: %v", path, ds)
 		}
-		if len(f.Painters) == 0 {
-			t.Errorf("%s declares no painter", path)
+		if len(f.Painters) == 0 && len(f.Templates) == 0 {
+			t.Errorf("%s declares no painter or template", path)
 		}
 		src, _ := std.Source(path)
 		// Reads like a project file: it has the edition header and no asset.
@@ -263,7 +263,7 @@ part a { }
 	_, ds = evalSrc(t, prefix+"import \"std/finsh\"\npart a { }\n")
 	wantCode(t, ds, diag.CodeUnknownName, "no library")
 	// A reserved library that is not shipped is valid but unsupported.
-	_, ds = evalSrc(t, prefix+"import \"std/hardware\"\npart a { }\n")
+	_, ds = evalSrc(t, prefix+"import \"std/cloth\"\npart a { }\n")
 	wantCode(t, ds, diag.CodeUnsupported, "not shipped")
 	// A project file import is outside the subset.
 	_, ds = evalSrc(t, prefix+"import \"helmet.gw\" as h\npart a { }\n")

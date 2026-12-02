@@ -187,6 +187,9 @@ func ticketUnits(name string) uint64 {
 	if u, ok := athleteUnits(name); ok {
 		return u
 	}
+	if u, ok := solidUnits(name); ok {
+		return u
+	}
 	panic("compiler: unregistered ticket " + name)
 }
 
@@ -204,7 +207,7 @@ func usesBranchClass(r *resolve.Resolved) bool {
 			return
 		}
 		switch n.Kind {
-		case "loft", "ellipsoid", "tube":
+		case "loft", "ellipsoid", "tube", "cone", "capsule", "torus", "extrude":
 			found = true
 		case "when":
 			if n.Cond != nil {
@@ -767,10 +770,14 @@ func schedule(outs []resolvedOutput, acc []acceptLevel, pol Policy) []Charge {
 			switch {
 			case phase == TicketSurface && isRigged(o.r):
 				ticket = TicketSurfaceRig
+			case phase == TicketSurface && usesSolidClass(o.r):
+				ticket = TicketSurfaceSolid
 			case phase == TicketSurface && usesBranchClass(o.r):
 				ticket = TicketSurfaceBranches
 			case phase == TicketEncode && isRigged(o.r):
 				ticket = TicketEncodeLarge
+			case phase == TicketEncode && usesSolidClass(o.r):
+				ticket = TicketEncodeSolid
 			case phase == TicketEncode && len(atlasesUsed(o.r)) > 0:
 				ticket = TicketEncodeImages
 			}

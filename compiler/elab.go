@@ -182,6 +182,11 @@ func findItems(items []ast.Item, name string) (diag.Span, bool) {
 			if sp, ok := pick(n.Name, n.Pair); ok {
 				return sp, true
 			}
+			if len(n.Items) > 0 {
+				if sp, ok := findItems(n.Items, name); ok {
+					return sp, true
+				}
+			}
 		case *ast.Array:
 			if sp, ok := pick(n.Name, n.Pair); ok {
 				return sp, true
@@ -263,6 +268,9 @@ func (e *elab) noFrameFields(n *resolve.Node, what string) bool {
 		name string
 		want float64
 	}{{"rot", 0}, {"scale", 1}, {"pivot", 0}} {
+		if f.name == "scale" && n.Kind == "mesh" {
+			continue
+		}
 		if !isTuple(n, f.name, f.want) {
 			e.unsupported(n.Name, "`%s` on %s is not supported yet: a socket is a point, so the compiler reads its `at` only", f.name, what)
 			ok = false

@@ -165,7 +165,7 @@ lod 1 {
 
 func TestUnsupportedIsRefusedNotSubstituted(t *testing.T) {
 	for _, c := range []struct{ name, src, want string }{
-		{"cone", strings.Replace(featureSource, "sphere { radius = 0.1 segments = 8 }\n  }\n  array lattice", "cone { radius = 0.1 height = 1 }\n  }\n  array lattice", 1), "cone"},
+		{"export in array", strings.Replace(featureSource, "instance { of = peg }", "part inner { export = on sphere { radius = 0.1 segments = 8 } }", 1), "export"},
 		{"socket rotation", strings.Replace(featureSource, "kind = tip at = (1, 0.5, 0)", "kind = tip at = (1, 0.5, 0) rot = (0, 90, 0)", 1), "rot"},
 	} {
 		p, ds := Build(lowerSource(t, []byte(c.src)), "")

@@ -1,0 +1,69 @@
+greenware 1
+
+// std/organic: reusable smooth organic forms built with Catmull-Clark
+// subdivision, smooth SDF blending, and rational thickened NURBS shells.
+
+// Soft Catmull-Clark subdivided cushion block resting cleanly on y.
+template cushion_block(x: length = 0m, y: length = 0m, z: length = 0m, width: length = 0.4m, height: length = 0.25m, depth: length = 0.4m) {
+  box {
+    at = (x, 0m, z)
+    rest_on = y
+    size = (width, height, depth)
+    subdivide {
+      levels = 2
+      crease = 0deg
+    }
+  }
+}
+
+// Smoothly blended SDF tri-lobe hub resting on y.
+template fillet_hub(x: length = 0m, y: length = 0m, z: length = 0m, radius: length = 0.12m, height: length = 0.14m) {
+  sdf {
+    at = (x, 0m, z)
+    rest_on = y
+    op = smooth_union
+    smooth = radius * 0.35
+    resolution = 22
+    cylinder {
+      at = (0m, height / 2, 0m)
+      radius = radius
+      height = height
+    }
+    capsule {
+      at = (0m, height * 0.4, 0m)
+      axis = +x
+      radius = radius * 0.45
+      height = radius * 3.0
+    }
+    capsule {
+      at = (0m, height * 0.4, 0m)
+      axis = +z
+      radius = radius * 0.45
+      height = radius * 3.0
+    }
+  }
+}
+
+// Thickened rational NURBS domed canopy shell (watertight closed solid).
+template canopy_shell(x: length = 0m, y: length = 0m, z: length = 0m, span: length = 0.6m, rise: length = 0.18m, thickness: length = 0.025m) {
+  let half = span / 2
+  nurbs_surface {
+    at = (x, y, z)
+    points_u = 3
+    points_v = 3
+    degree_u = 2
+    degree_v = 2
+    seg_u = 10
+    seg_v = 10
+    thickness = thickness
+    point (-half, 0m, -half, 1)
+    point (0m, rise * 0.35, -half, 1)
+    point (half, 0m, -half, 1)
+    point (-half, rise * 0.35, 0m, 1)
+    point (0m, rise, 0m, 1.4)
+    point (half, rise * 0.35, 0m, 1)
+    point (-half, 0m, half, 1)
+    point (0m, rise * 0.35, half, 1)
+    point (half, 0m, half, 1)
+  }
+}

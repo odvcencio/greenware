@@ -158,6 +158,34 @@ func (r *run) shape(s *ast.Shape, sc *scope) *Node {
 			}
 		}
 	}
+	if k.Name == "capsule" {
+		rad, okR := field(n.Fields, "radius")
+		ht, okH := field(n.Fields, "height")
+		if okR && okH && rad.Valid() && ht.Valid() && ht.Num < float64(2*rad.Num)-1e-9 {
+			r.report(diag.New(diag.CodeFieldRange, settingSpan(s, "height"), "capsule height %s must be at least 2*radius", ht.Format()))
+		}
+	}
+	if k.Name == "torus" {
+		maj, okM := field(n.Fields, "major_radius")
+		mn, okN := field(n.Fields, "minor_radius")
+		if okM && okN && maj.Valid() && mn.Valid() && mn.Num >= maj.Num {
+			r.report(diag.New(diag.CodeFieldRange, settingSpan(s, "minor_radius"), "torus minor_radius %s must be less than major_radius %s", mn.Format(), maj.Format()))
+		}
+	}
+	if k.Name == "nurbs_surface" && rowsOK {
+		pu, okU := field(n.Fields, "points_u")
+		pv, okV := field(n.Fields, "points_v")
+		if okU && okV && pu.Valid() && pv.Valid() {
+			want := int(pu.Num) * int(pv.Num)
+			if len(n.Rows) != want {
+				r.report(diag.New(diag.CodeMissing, s.KindSpan, "`nurbs_surface` with points_u=%d, points_v=%d needs %d `point` rows, found %d", int(pu.Num), int(pv.Num), want, len(n.Rows)))
+			}
+		}
+	}
+	if len(s.Items) > 0 {
+		bsc := r.bodyScope(sc, s.Items)
+		n.Children = append(n.Children, r.items(s.Items, bsc)...)
+	}
 	for _, b := range s.Blocks {
 		bk, _ := registry.Lookup(registry.CtxShape, b.Kind)
 		child := &Node{Kind: b.Kind}

@@ -265,6 +265,8 @@ func BuildWith(file *ast.File, outputName string, opts Options) (*Product, *Rece
 		var ref *Refusal
 		if isRigged(ro.r) {
 			ref = athleteClassBoundFiles(op)
+		} else if usesSolidClass(ro.r) {
+			ref = solidClassBoundFiles(op)
 		} else {
 			ref = classBoundFiles(op, usesBranchClass(ro.r), len(atlasesUsed(ro.r)) > 0)
 		}

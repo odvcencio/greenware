@@ -145,13 +145,13 @@ func (l *lowerer) block(n *lang.Node, ctx registry.Context, inMirror bool) Item 
 	case ctx == registry.CtxCollision:
 		return &Collider{Kind: kind, KindSpan: ksp, Name: name, Pair: pair, Span: sp, Settings: l.settingsOnly(body, k)}
 	case k.IsShape:
-		return l.shape(n, k, name, pair)
+		return l.shape(n, k, name, pair, inMirror)
 	}
 	l.report(diag.New(diag.CodeUnknownField, ksp, "block `%s` is not allowed here", kind))
 	return nil
 }
 
-func (l *lowerer) shape(n *lang.Node, k *registry.Kind, name, pair Ident) Item {
+func (l *lowerer) shape(n *lang.Node, k *registry.Kind, name, pair Ident, inMirror bool) Item {
 	kn := n.Field("kind")
 	s := &Shape{Kind: k.Name, KindSpan: span(kn), Name: name, Pair: pair, Span: span(n)}
 	settings, rest := l.settings(bodyItems(n.Field("body")), k)
@@ -159,6 +159,12 @@ func (l *lowerer) shape(n *lang.Node, k *registry.Kind, name, pair Ident) Item {
 	for _, it := range rest {
 		switch it.Kind() {
 		case "row", "sample_row":
+			if len(k.Rows) == 0 && k.Contains {
+				if sub := l.item(it, registry.CtxPart, inMirror); sub != nil {
+					s.Items = append(s.Items, sub)
+				}
+				continue
+			}
 			if r := l.rowItem(it, k); r != nil {
 				s.Rows = append(s.Rows, r)
 			}
@@ -171,6 +177,12 @@ func (l *lowerer) shape(n *lang.Node, k *registry.Kind, name, pair Ident) Item {
 				}
 			}
 			if !allowed {
+				if k.Contains {
+					if sub := l.item(it, registry.CtxPart, inMirror); sub != nil {
+						s.Items = append(s.Items, sub)
+					}
+					continue
+				}
 				if registry.IsKnownUnsupported(registry.CtxShape, bk.Text()) {
 					l.unsupported(bk, "`"+bk.Text()+"`")
 					continue
@@ -205,6 +217,12 @@ func (l *lowerer) shape(n *lang.Node, k *registry.Kind, name, pair Ident) Item {
 			}
 			s.Blocks = append(s.Blocks, blk)
 		default:
+			if k.Contains {
+				if sub := l.item(it, registry.CtxPart, inMirror); sub != nil {
+					s.Items = append(s.Items, sub)
+				}
+				continue
+			}
 			l.notAllowed(it, k)
 		}
 	}

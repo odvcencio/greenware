@@ -60,8 +60,24 @@ func (e *elab) shape(n *resolve.Node, c wctx) {
 	switch n.Kind {
 	case "cylinder":
 		m, err = e.cylinder(n)
+	case "cone":
+		m, err = e.cone(n)
 	case "sphere":
 		m, err = e.sphere(n)
+	case "capsule":
+		m, err = e.capsule(n)
+	case "torus":
+		m, err = e.torus(n)
+	case "extrude":
+		m, err = e.extrude(n)
+	case "nurbs_surface":
+		m, err = e.nurbsSurface(n)
+	case "mesh":
+		m, err = e.meshImport(n)
+	case "boolean":
+		m, err = e.booleanShape(n, c)
+	case "sdf":
+		m, err = e.sdfShape(n)
 	case "sweep":
 		m, err = e.sweep(n)
 	case "lathe":
@@ -75,12 +91,27 @@ func (e *elab) shape(n *resolve.Node, c wctx) {
 	case "box":
 		m, err = e.box(n)
 	default:
-		e.report(diag.CodeUnsupported, e.spanOfShape(n), "the shape `%s` is not supported yet by the compiler (box, cylinder, sphere, sweep, lathe, loft, ellipsoid and tube are)", n.Kind)
+		e.report(diag.CodeUnsupported, e.spanOfShape(n), "the shape `%s` is not supported yet by the compiler", n.Kind)
 		return
 	}
 	if err != nil {
 		e.fail(n.Name, err)
 		return
+	}
+	if sub := child(n, "subdivide"); sub != nil {
+		m, err = build.Subdivide(m, build.SubdivideOptions{
+			Levels:      int(num(sub, "levels")),
+			CreaseAngle: num(sub, "crease"),
+		})
+		if err != nil {
+			e.fail(n.Name, err)
+			return
+		}
+	}
+	if rest, has := n.Get("rest_on"); has && rest.Valid() {
+		if lo, _, okB := m.Bounds(); okB {
+			m = m.Translate(mesh.Vec3{0, rest.Num - lo[1], 0})
+		}
 	}
 	if label(n, "normals") == "faces" {
 		faceNormals(m)

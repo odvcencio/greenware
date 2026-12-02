@@ -1,0 +1,91 @@
+greenware 1
+
+// std/hardware: reusable parametric mechanical fasteners, collars, flanges and
+// brackets built from Greenware's deterministic solid-modeling primitives.
+
+// Hex-head machine bolt with shank and beveled cylindrical head.
+template hex_bolt(x: length = 0m, y: length = 0m, z: length = 0m, radius: length = 0.008m, length: length = 0.05m) {
+  let head_h = radius * 1.3
+  let head_r = radius * 1.9
+  cylinder {
+    at = (x, y + length / 2, z)
+    radius = radius
+    height = length
+    segments = 16
+    caps = on
+  }
+  cylinder {
+    at = (x, y + length + head_h / 2, z)
+    radius = head_r
+    height = head_h
+    segments = 6
+    caps = on
+  }
+}
+
+// Sealing collar / torus O-ring around the +Y axis.
+template grommet_ring(x: length = 0m, y: length = 0m, z: length = 0m, major_radius: length = 0.05m, tube_radius: length = 0.01m) {
+  torus {
+    at = (x, y, z)
+    major_radius = major_radius
+    minor_radius = tube_radius
+    major_segments = 28
+    minor_segments = 12
+  }
+}
+
+// Concave L-section structural gusset bracket resting on y.
+template gusset_bracket(x: length = 0m, y: length = 0m, z: length = 0m, leg: length = 0.12m, thickness: length = 0.02m, width: length = 0.03m) {
+  extrude {
+    at = (x, 0m, z)
+    rest_on = y
+    axis = +x
+    depth = width
+    point (0m, 0m)
+    point (leg, 0m)
+    point (leg, thickness)
+    point (thickness, thickness)
+    point (thickness, leg)
+    point (0m, leg)
+  }
+}
+
+// Smooth-blended mounting boss with central through-bore (watertight SDF).
+template bearing_boss(x: length = 0m, y: length = 0m, z: length = 0m, outer_radius: length = 0.06m, bore_radius: length = 0.025m, height: length = 0.08m) {
+  sdf {
+    at = (x, 0m, z)
+    rest_on = y
+    op = subtract
+    resolution = 22
+    sdf {
+      op = smooth_union
+      smooth = outer_radius * 0.2
+      cylinder {
+        at = (0m, height * 0.15, 0m)
+        radius = outer_radius * 1.35
+        height = height * 0.3
+      }
+      cylinder {
+        at = (0m, height * 0.5, 0m)
+        radius = outer_radius
+        height = height
+      }
+    }
+    cylinder {
+      at = (0m, height * 0.5, 0m)
+      radius = bore_radius
+      height = height * 2.2
+    }
+  }
+}
+
+// Protective rubber bumper pin (hemisphere-capped capsule).
+template bumper_pin(x: length = 0m, y: length = 0m, z: length = 0m, radius: length = 0.015m, height: length = 0.05m) {
+  capsule {
+    at = (x, 0m, z)
+    rest_on = y
+    radius = radius
+    height = height
+    segments = 18
+  }
+}

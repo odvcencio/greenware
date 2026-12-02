@@ -137,6 +137,9 @@ func (r *run) declareItems(s *symbols, add adder, items []ast.Item, top bool, ro
 			r.declareItems(s, add, n.Items, false, rootName)
 		case *ast.Shape:
 			pair(registry.NsGeometry, n.Name, n.Pair, &decl{})
+			if len(n.Items) > 0 {
+				r.declareItems(s, add, n.Items, false, rootName)
+			}
 		case *ast.Array:
 			pair(registry.NsGeometry, n.Name, n.Pair, &decl{})
 			r.declareItems(s, add, n.Items, false, rootName)

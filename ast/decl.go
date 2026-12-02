@@ -193,7 +193,7 @@ type Part struct {
 	TopLevel bool
 }
 
-// Shape is a shape such as cylinder, sphere, sweep or lathe.
+// Shape is a shape such as cylinder, sphere, sweep, lathe, boolean or sdf.
 type Shape struct {
 	Kind     string
 	KindSpan diag.Span
@@ -203,6 +203,7 @@ type Shape struct {
 	Settings []*Setting
 	Rows     []RowItem
 	Blocks   []*Block
+	Items    []Item
 }
 
 // Array repeats its items.

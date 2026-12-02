@@ -26,22 +26,31 @@ func TestFinishIsPinned(t *testing.T) {
 }
 
 func TestSourceLookup(t *testing.T) {
-	if got := Names(); len(got) != 1 || got[0] != "finish" {
-		t.Errorf("names %v", got)
+	want := []string{"architecture", "finish", "hardware", "organic"}
+	got := Names()
+	if len(got) != len(want) {
+		t.Fatalf("names %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("names[%d] = %q, want %q", i, got[i], want[i])
+		}
 	}
 	for _, bad := range []string{"finish", "std/", "std/finish.gw", "std/a/b", "std/../finish", "lib/finish", ""} {
 		if _, ok := Source(bad); ok {
 			t.Errorf("Source(%q) found a file", bad)
 		}
 	}
-	b, ok := Source("std/finish")
-	if !ok || !bytes.HasPrefix(b, []byte("greenware 1")) {
-		t.Errorf("std/finish does not start with the edition header")
+	for _, lib := range want {
+		b, ok := Source("std/" + lib)
+		if !ok || !bytes.HasPrefix(b, []byte("greenware 1")) {
+			t.Errorf("std/%s does not start with the edition header", lib)
+		}
+		if strings.Contains(string(b), "\r") {
+			t.Errorf("std/%s has CR bytes: its digest would depend on checkout line endings", lib)
+		}
 	}
-	if strings.Contains(string(b), "\r") {
-		t.Error("the library has CR bytes: its digest would depend on checkout line endings")
-	}
-	for _, p := range []string{"std/hardware", "std/cloth", "std/lettering", "std/kinds"} {
+	for _, p := range []string{"std/cloth", "std/lettering", "std/kinds"} {
 		if !IsPlanned(p) {
 			t.Errorf("%s is reserved", p)
 		}
@@ -49,7 +58,7 @@ func TestSourceLookup(t *testing.T) {
 			t.Errorf("%s is not shipped", p)
 		}
 	}
-	if IsPlanned("std/finish") || IsPlanned("x/hardware") {
+	if IsPlanned("std/finish") || IsPlanned("std/hardware") || IsPlanned("x/hardware") {
 		t.Error("IsPlanned is too wide")
 	}
 }

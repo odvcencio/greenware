@@ -46,6 +46,7 @@ func shapeFields(extra ...Field) []Field {
 	common := []Field{
 		{Name: "at", Type: tPoint, Default: origin(), Doc: "Translation of the shape in its part's frame."},
 		{Name: "rot", Type: tRotation, Default: dv(units.Tuple(units.Ang(0), units.Ang(0), units.Ang(0))), Doc: "Rotation, applied before the translation."},
+		{Name: "rest_on", Type: tLength, Doc: "Optional Y elevation to rest the shape's lowest point on."},
 		{Name: "material", Type: ref(NsMaterial), Doc: "Material; absent inherits from the part."},
 		{Name: "uv", Type: enum("auto", "planar", "box", "cylindrical", "spherical"), Default: dv(units.Label("auto")), Doc: "UV projection."},
 		Field{Name: "normals", Type: enum("smooth", "faces"), Doc: "Vertex normals. Absent means smooth. `smooth` is the shape's own rule (exact radial on a tube, smooth sides on a loft). `faces` sums the unnormalised normals of each corner's triangles, caps included, as the game's builder does."},
@@ -171,7 +172,7 @@ var kinds = []*Kind{
 			segments(16, 3),
 			Field{Name: "caps", Type: tSwitch, Default: dv(units.Switch(true)), Doc: "Close the ends."},
 		),
-		Blocks: []string{"bevel"}, Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"bevel", "subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "cone", Context: CtxPart, IsShape: true, Doc: "A cone or frustum along an axis.",
@@ -183,7 +184,7 @@ var kinds = []*Kind{
 			segments(16, 3),
 			Field{Name: "caps", Type: tSwitch, Default: dv(units.Switch(true)), Doc: "Close the ends."},
 		),
-		Blocks: []string{"bevel"}, Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"bevel", "subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "box", Context: CtxPart, IsShape: true, Doc: "A box.",
@@ -191,7 +192,7 @@ var kinds = []*Kind{
 			Field{Name: "size", Type: tExtent, Required: true, Doc: "Full size along x, y and z."},
 			segments(1, 1),
 		),
-		Blocks: []string{"bevel"}, Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"bevel", "subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "sphere", Context: CtxPart, IsShape: true, Doc: "A sphere.",
@@ -200,7 +201,88 @@ var kinds = []*Kind{
 			segments(16, 3),
 			Field{Name: "rings", Type: tInteger, Min: fp(2), Derived: "half the segments, rounded up", Doc: "Latitude divisions."},
 		),
-		Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "capsule", Context: CtxPart, IsShape: true, Doc: "A hemisphere-capped cylinder along an axis. Height is the total tip-to-tip height (at least 2 * radius).",
+		Fields: shapeFields(
+			Field{Name: "radius", Type: tLength, Required: true, Positive: true, Doc: "Hemisphere and barrel radius."},
+			Field{Name: "height", Type: tLength, Required: true, Positive: true, Doc: "Total tip-to-tip height along the axis (>= 2 * radius)."},
+			Field{Name: "axis", Type: tAxis, Default: dv(units.Axis("+y")), Doc: "Axis of the capsule."},
+			segments(24, 3),
+			Field{Name: "rings", Type: tInteger, Min: fp(2), Derived: "quarter of segments, at least 2", Doc: "Latitude divisions per hemisphere."},
+		),
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "torus", Context: CtxPart, IsShape: true, Doc: "A torus ring (full or capped partial arc) around an axis.",
+		Fields: shapeFields(
+			Field{Name: "major_radius", Type: tLength, Required: true, Positive: true, Doc: "Radius from centre to tube centreline."},
+			Field{Name: "minor_radius", Type: tLength, Required: true, Positive: true, Doc: "Radius of the circular tube (< major_radius)."},
+			Field{Name: "axis", Type: tAxis, Default: dv(units.Axis("+y")), Doc: "Axis perpendicular to the ring plane."},
+			Field{Name: "major_segments", Type: tInteger, Default: dv(units.Num(32)), Min: fp(3), Doc: "Divisions around the major ring."},
+			Field{Name: "minor_segments", Type: tInteger, Default: dv(units.Num(16)), Min: fp(3), Doc: "Divisions around the tube cross-section."},
+			Field{Name: "arc", Type: Type{Kind: TAngleRange}, Default: dv(units.Pair(units.Ang(0), units.Ang(units.TwoPi))), Doc: "Angular span, written lo..hi."},
+		),
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "extrude", Context: CtxPart, IsShape: true, Doc: "A 2D polygon profile (x, z) extruded along an axis with deterministic ear-clipping caps.",
+		Fields: shapeFields(
+			Field{Name: "depth", Type: tLength, Required: true, Positive: true, Doc: "Extrusion length along the axis."},
+			Field{Name: "axis", Type: tAxis, Default: dv(units.Axis("+y")), Doc: "Extrusion axis."},
+			segments(1, 1),
+			Field{Name: "twist", Type: tAngle, Default: dv(units.Ang(0)), Doc: "Total twist from bottom to top."},
+			Field{Name: "end_scale", Type: tNumber, Default: dv(units.Num(1)), Positive: true, Doc: "Uniform profile scale at the +axis end."},
+			Field{Name: "bevel", Type: tLength, Default: dv(units.Len(0)), NonNegative: true, Doc: "Optional cap bevel inset and height."},
+			Field{Name: "caps", Type: tSwitch, Default: dv(units.Switch(true)), Doc: "Close both ends."},
+		),
+		Rows:   []RowSpec{{Name: "point", MinRows: 3, Columns: []Column{{"x", tLength, false}, {"z", tLength, false}}}},
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "nurbs_surface", Context: CtxPart, IsShape: true, Doc: "A rational tensor-product NURBS surface (or closed thickened shell when thickness > 0). Rows supply control points row-major [v*points_u + u] as (x, y, z, weight).",
+		Fields: shapeFields(
+			Field{Name: "points_u", Type: tInteger, Required: true, Min: fp(2), Doc: "Control point columns in U."},
+			Field{Name: "points_v", Type: tInteger, Required: true, Min: fp(2), Doc: "Control point rows in V."},
+			Field{Name: "degree_u", Type: tInteger, Default: dv(units.Num(0)), Min: fp(0), Doc: "Degree in U (0 chooses min(3, points_u - 1))."},
+			Field{Name: "degree_v", Type: tInteger, Default: dv(units.Num(0)), Min: fp(0), Doc: "Degree in V (0 chooses min(3, points_v - 1))."},
+			Field{Name: "seg_u", Type: tInteger, Default: dv(units.Num(16)), Min: fp(1), Doc: "Tessellation divisions in U."},
+			Field{Name: "seg_v", Type: tInteger, Default: dv(units.Num(16)), Min: fp(1), Doc: "Tessellation divisions in V."},
+			Field{Name: "thickness", Type: tLength, Default: dv(units.Len(0)), NonNegative: true, Doc: "If positive, thickens the patch into a closed watertight shell."},
+		),
+		Rows:   []RowSpec{{Name: "point", MinRows: 4, Columns: []Column{{"x", tLength, false}, {"y", tLength, false}, {"z", tLength, false}, {"weight", tNumber, false}}}},
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "boolean", Context: CtxPart, IsShape: true, Contains: true, Doc: "Deterministic CSG boolean solid combining child shapes sequentially (first op second op ...).",
+		Fields: shapeFields(
+			Field{Name: "op", Type: enum("union", "subtract", "intersect"), Required: true, Doc: "Boolean solid operation."},
+			Field{Name: "resolution", Type: tInteger, Default: dv(units.Num(0)), Min: fp(0), Max: fp(128), Doc: "0 runs exact polyhedral BSP; > 0 runs watertight volumetric Surface Nets."},
+		),
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "sdf", Context: CtxPart, IsShape: true, Contains: true, Doc: "Deterministic signed-distance implicit solid (union, subtract, intersect, smooth_*, shell, round) polygonized into a watertight manifold mesh via Surface Nets.",
+		Fields: shapeFields(
+			Field{Name: "op", Type: enum("union", "subtract", "intersect", "smooth_union", "smooth_subtract", "smooth_intersect", "shell", "round"), Default: dv(units.Label("union")), Doc: "Implicit combinator or modifier over child shapes / nested sdf blocks."},
+			Field{Name: "smooth", Type: tLength, Default: dv(units.Len(0)), NonNegative: true, Doc: "Smooth blend radius for smooth_union, smooth_subtract, smooth_intersect."},
+			Field{Name: "thickness", Type: tLength, Default: dv(units.Len(0)), NonNegative: true, Doc: "Wall thickness for op = shell."},
+			Field{Name: "round", Type: tLength, Default: dv(units.Len(0)), NonNegative: true, Doc: "Rounding radius for op = round."},
+			Field{Name: "resolution", Type: tInteger, Default: dv(units.Num(32)), Min: fp(6), Max: fp(160), Doc: "Surface Nets grid resolution along the longest axis."},
+		),
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
+	},
+	{
+		Name: "mesh", Context: CtxPart, IsShape: true, Doc: "Imports an external pinned GLB mesh verified fail-closed against its SHA-256 digest.",
+		Fields: shapeFields(
+			Field{Name: "file", Type: tString, Required: true, Doc: "Relative path to the .glb asset."},
+			Field{Name: "sha256", Type: tString, Required: true, Doc: "Pinned lowercase hex SHA-256 of the .glb bytes."},
+			Field{Name: "scale", Type: tNumber, Default: dv(units.Num(1)), Positive: true, Doc: "Uniform scale factor."},
+			Field{Name: "normalize_height", Type: tLength, Default: dv(units.Len(0)), NonNegative: true, Doc: "If positive, rescales so total Y height matches this length."},
+			Field{Name: "center", Type: tSwitch, Default: dv(units.Switch(false)), Doc: "If on, moves bounding-box bottom-centre to (0,0,0) before at."},
+		),
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "lathe", Context: CtxPart, IsShape: true, Doc: "A profile turned about an axis.",
@@ -210,8 +292,8 @@ var kinds = []*Kind{
 			Field{Name: "axis", Type: tAxis, Default: dv(units.Axis("+y")), Doc: "Axis of revolution."},
 			Field{Name: "arc", Type: Type{Kind: TAngleRange}, Default: dv(units.Pair(units.Ang(0), units.Ang(units.TwoPi))), Doc: "Angular span, written lo..hi."},
 		),
-		Rows:  []RowSpec{{Name: "point", MinRows: 2, Columns: []Column{{"radius", tLength, true}, {"height", tLength, false}}}},
-		Names: NameOptional, Ns: NsGeometry,
+		Rows:   []RowSpec{{Name: "point", MinRows: 2, Columns: []Column{{"radius", tLength, true}, {"height", tLength, false}}}},
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "sweep", Context: CtxPart, IsShape: true, Doc: "A profile swept along a path.",
@@ -222,7 +304,7 @@ var kinds = []*Kind{
 			Field{Name: "caps", Type: enum("off", "both", "start", "end"), Default: dv(units.Label("off")), Doc: "Which ends are closed."},
 			Field{Name: "frame", Type: enum("minimal", "tube"), Default: dv(units.Label("minimal")), Doc: "How the profile turns along the path."},
 		),
-		Blocks: []string{"path"}, Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"path", "subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "ellipsoid", Context: CtxPart, IsShape: true, Doc: "An ellipsoid with its own radii. The end rings keep a small floor, so each end is a small capped polygon.",
@@ -234,7 +316,7 @@ var kinds = []*Kind{
 			Field{Name: "seam", Type: tSwitch, Default: dv(units.Switch(true)), Doc: "Keep the repeated column at u = 1 so a texture runs once round. `off` writes n corners a ring: the last band wraps back to column 0 and its u runs from (n-1)/n to 0, as a plain ring stack's does."},
 			Field{Name: "weld_caps", Type: tSwitch, Default: dv(units.Switch(false)), Doc: "Fan each cap over the end ring's own corners: the cap takes the side's smooth normals and adds no vertices. The default gives a cap corners of its own with a flat normal."},
 		),
-		Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "loft", Context: CtxPart, IsShape: true, Doc: "Rings joined by bands. Each `ring` row gives the values of one ring; the default columns are (x, y, z, rx, rz) and the ring is an ellipse.",
@@ -250,7 +332,7 @@ var kinds = []*Kind{
 		),
 		Rows: []RowSpec{{Name: "ring", MinRows: 2, Dynamic: true,
 			Columns: []Column{{"x", tLength, false}, {"y", tLength, false}, {"z", tLength, false}, {"rx", tLength, true}, {"rz", tLength, true}}}},
-		Names: NameOptional, Ns: NsGeometry,
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	{
 		Name: "tube", Context: CtxPart, IsShape: true, Doc: "A circle carried through the `point` rows, with its frame recomputed at every point. Open ends are not capped.",
@@ -262,8 +344,8 @@ var kinds = []*Kind{
 			Field{Name: "diagonal", Type: enum("a", "flip"), Doc: "Which diagonal splits each band of the tube. Absent or `a` splits from a ring's corner j to the next ring's corner j + 1; `flip` splits from corner j + 1 to the next ring's corner j."},
 			Field{Name: "v_by", Type: enum("length", "point"), Doc: "How texture v is spread along the path (absent means length). How texture v is spread along the path. `length` gives each ring its share of the path length; `point` gives it its share of the point count."},
 		),
-		Rows:  []RowSpec{{Name: "point", MinRows: 2, Columns: pointRow3}},
-		Names: NameOptional, Ns: NsGeometry,
+		Rows:   []RowSpec{{Name: "point", MinRows: 2, Columns: pointRow3}},
+		Blocks: []string{"subdivide"}, Names: NameOptional, Ns: NsGeometry,
 	},
 	// Blocks inside shapes.
 	{
@@ -277,6 +359,13 @@ var kinds = []*Kind{
 	{
 		Name: "path", Context: CtxShape, Doc: "The ordered points a sweep follows.",
 		Rows: []RowSpec{{Name: "point", MinRows: 2, Columns: pointRow3}},
+	},
+	{
+		Name: "subdivide", Context: CtxShape, Doc: "Applies deterministic Catmull-Clark subdivision to the enclosing shape.",
+		Fields: []Field{
+			{Name: "levels", Type: tInteger, Default: dv(units.Num(1)), Min: fp(1), Max: fp(4), Doc: "Subdivision iterations (1..4)."},
+			{Name: "crease", Type: tAngle, Default: dv(units.Ang(0)), NonNegative: true, Doc: "Edges sharper than this angle stay creased (0 smooths all interior edges)."},
+		},
 	},
 	// Part items.
 	{
@@ -697,8 +786,7 @@ func KindNames(ctx Context) []string {
 // knownUnsupported lists block kinds the language defines that this compiler
 // does not read, by context.
 var knownUnsupported = map[Context][]string{
-	CtxPart:      {"capsule", "torus", "extrude", "panel", "subdivide", "boolean", "plug", "mount", "skeleton", "skin", "joint"},
-	CtxShape:     {"subdivide"},
+	CtxPart:      {"panel", "plug", "mount", "skeleton", "skin", "joint"},
 	CtxCollision: {"hull", "trimesh"},
 }
 

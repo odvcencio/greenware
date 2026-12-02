@@ -25,7 +25,7 @@ const Prefix = "std/"
 
 // Planned lists the library names the language reserves and this compiler does
 // not ship yet.
-var Planned = []string{"cloth", "hardware", "kinds", "lettering"}
+var Planned = []string{"cloth", "kinds", "lettering"}
 
 // Names returns the names of the shipped libraries, sorted: "finish" for the
 // import "std/finish".

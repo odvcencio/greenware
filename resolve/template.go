@@ -60,11 +60,31 @@ func (r *run) formalValue(e ast.Expr, v units.Value, t registry.Type, sp diag.Sp
 // names are the document's and the formals; what it leaves unset is filled
 // from where it lands. The call makes no node of its own.
 func (r *run) templateCall(c *ast.TemplateCall, sc *scope) []*Node {
-	if strings.Contains(c.Name, ".") {
-		r.report(diag.New(diag.CodeUnsupported, c.NameSpan, "the qualified template `%s` is valid in the language but outside this compiler's subset", c.Name))
-		return nil
+	var t *ast.Template
+	if qual, tname, ok := strings.Cut(c.Name, "."); ok {
+		lib := r.libs[qual]
+		if lib == nil {
+			r.report(diag.New(diag.CodeUnsupported, c.NameSpan, "the qualified template `%s` is valid in the language but outside this compiler's subset", c.Name))
+			return nil
+		}
+		var names []string
+		for _, lt := range lib.file.Templates {
+			names = append(names, lt.Name.Name)
+			if lt.Name.Name == tname {
+				t = lt
+			}
+		}
+		if t == nil {
+			d := diag.New(diag.CodeUnknownName, c.NameSpan, "library `%s` has no template named `%s`", lib.path, tname)
+			if s, ok := registry.Suggest(tname, names); ok {
+				d = d.WithEdit("write "+qual+"."+s, c.NameSpan, qual+"."+s)
+			}
+			r.report(d)
+			return nil
+		}
+	} else {
+		t = r.syms.templates[c.Name]
 	}
-	t := r.syms.templates[c.Name]
 	if t == nil {
 		d := diag.New(diag.CodeUnknownName, c.NameSpan, "no template is named `%s`", c.Name)
 		var names []string

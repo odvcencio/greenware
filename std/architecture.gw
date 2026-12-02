@@ -1,0 +1,58 @@
+greenware 1
+
+// std/architecture: reusable parametric architectural structural elements with
+// exact rest_on floor alignment and watertight solid topology.
+
+// Tapered architectural pedestal column with stepped plinth base and capital.
+template pedestal_column(x: length = 0m, y: length = 0m, z: length = 0m, radius: length = 0.25m, height: length = 3.0m) {
+  let plinth_h = height * 0.08
+  let shaft_h = height * 0.84
+  let cap_h = height * 0.08
+  box {
+    at = (x, y + plinth_h / 2, z)
+    size = (radius * 2.6, plinth_h, radius * 2.6)
+  }
+  cone {
+    at = (x, y + plinth_h + shaft_h / 2, z)
+    radius = radius
+    top_radius = radius * 0.85
+    height = shaft_h
+    segments = 24
+    caps = on
+  }
+  box {
+    at = (x, y + plinth_h + shaft_h + cap_h / 2, z)
+    size = (radius * 2.4, cap_h, radius * 2.4)
+  }
+}
+
+// Safety bollard post with domed capsule silhouette resting cleanly on y.
+template bollard_post(x: length = 0m, y: length = 0m, z: length = 0m, radius: length = 0.09m, height: length = 0.95m) {
+  capsule {
+    at = (x, 0m, z)
+    rest_on = y
+    radius = radius
+    height = height
+    segments = 24
+  }
+  torus {
+    at = (x, y + height - radius * 1.4, z)
+    major_radius = radius
+    minor_radius = radius * 0.08
+    major_segments = 24
+    minor_segments = 10
+  }
+}
+
+// Cantilevered architectural stair tread with beveled front nosing.
+template stair_tread(x: length = 0m, y: length = 0m, z: length = 0m, width: length = 1.2m, run: length = 0.30m, thickness: length = 0.05m) {
+  box {
+    at = (x, 0m, z)
+    rest_on = y
+    size = (width, thickness, run)
+    bevel {
+      width = thickness * 0.15
+      segments = 2
+    }
+  }
+}
