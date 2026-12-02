@@ -43,9 +43,17 @@ func SHA256Hex(b []byte) string {
 }
 
 // CanonicalTarget resolves path to its absolute canonical filesystem target,
-// following symlinks so cooperating writers lock and atomically rename onto
-// the exact same underlying file without breaking symlinks.
+// following symlinks (including dangling destination symlinks and symlinked
+// ancestors when intermediate directories do not yet exist) so cooperating
+// writers and confinement checks always inspect the real destination.
 func CanonicalTarget(path string) (string, error) {
+	return canonicalTargetDepth(path, 0)
+}
+
+func canonicalTargetDepth(path string, depth int) (string, error) {
+	if depth > 40 {
+		return "", fmt.Errorf("too many symlink levels resolving %s", path)
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -55,12 +63,39 @@ func CanonicalTarget(path string) (string, error) {
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	// Target does not exist yet: resolve parent directory symlinks instead.
-	dir := filepath.Dir(abs)
-	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(resolvedDir, filepath.Base(abs)), nil
+	// If abs itself is a dangling symlink, resolve its link target explicitly so
+	// callers never replace the symlink itself or miss an out-of-root target.
+	if st, lerr := os.Lstat(abs); lerr == nil && (st.Mode()&os.ModeSymlink) != 0 {
+		link, rerr := os.Readlink(abs)
+		if rerr != nil {
+			return "", rerr
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(abs), link)
+		}
+		return canonicalTargetDepth(link, depth+1)
 	}
-	return abs, nil
+	// Target (and possibly intermediate parent dirs) does not exist yet: walk up
+	// to the nearest existing ancestor, resolve symlinks there, and re-append.
+	var suffix []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := resolved
+			for i := len(suffix) - 1; i >= 0; i-- {
+				out = filepath.Join(out, suffix[i])
+			}
+			return out, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
 }
 
 var (

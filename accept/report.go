@@ -49,21 +49,81 @@ type Span struct {
 	End   int `json:"end"`
 }
 
+// Witness carries typed 3D geometric provenance for CAD assertions (clearance,
+// interference, min_wall_thickness, overhang_area, socket_aligned, com_margin)
+// so Studio, Recall, and the parametric repair solver share one exact model.
+type Witness struct {
+	Kind         string      `json:"kind"`
+	PartA        string      `json:"part_a,omitempty"`
+	PartB        string      `json:"part_b,omitempty"`
+	PointA       *[3]float64 `json:"point_a,omitempty"`
+	PointB       *[3]float64 `json:"point_b,omitempty"`
+	Measured     float64     `json:"measured"`
+	Threshold    *float64    `json:"threshold,omitempty"`
+	Op           string      `json:"op,omitempty"`
+	Margin       *float64    `json:"margin,omitempty"`
+	Units        string      `json:"units,omitempty"`
+	Valid        bool        `json:"valid"`
+	Sampled      bool        `json:"sampled,omitempty"`
+	Conservative bool        `json:"conservative,omitempty"`
+}
+
+// ReferenceInput records an external reference file (e.g. outline mask + view
+// camera JSON) read during acceptance so dependency hashes and preview->apply
+// conflict checks can detect edits to external reference assets.
+type ReferenceInput struct {
+	Path       string `json:"path"`
+	MaskSHA256 string `json:"mask_sha256,omitempty"`
+	ViewSHA256 string `json:"view_sha256,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// ExpectationKey returns the stable deterministic identity of an expectation
+// across candidate builds of the same pinned `.accept.gw` contract.
+func ExpectationKey(block, output string, lod int, sp Span) string {
+	return block + "/" + output + "/lod" + strconvItoa(lod) + "/" + strconvItoa(sp.Start) + ":" + strconvItoa(sp.End)
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
 // ExpectReport is the result of one expect at one output and level.
 type ExpectReport struct {
-	Span    Span    `json:"span"`
-	Message string  `json:"message"`
-	Verdict Verdict `json:"verdict"`
-	Detail  string  `json:"detail,omitempty"`
+	ID      string   `json:"id,omitempty"`
+	Span    Span     `json:"span"`
+	Message string   `json:"message"`
+	Verdict Verdict  `json:"verdict"`
+	Detail  string   `json:"detail,omitempty"`
 	// Code is the diagnostic code of a refusal that has its own, GW-UNIT; it is
 	// empty otherwise and the diagnostic is GW-ACCEPT.
 	Code     string    `json:"code,omitempty"`
 	Measures []Measure `json:"measures"`
+	Witness  *Witness  `json:"witness,omitempty"`
 }
 
 // LevelReport holds the expects of one output at one level. Problem is set
 // instead of Expects when the level's decoded file is not available.
 type LevelReport struct {
+	Block            string         `json:"block,omitempty"`
 	Output           string         `json:"output"`
 	LOD              int            `json:"lod"`
 	File             string         `json:"file,omitempty"`
@@ -93,8 +153,11 @@ type Report struct {
 	// contract, profile and sha256 as a build records them. Absent when the
 	// file imports none.
 	Inputs []datapkg.Input `json:"inputs,omitempty"`
-	Totals Totals          `json:"totals"`
-	Levels []LevelReport   `json:"levels"`
+	// ReferenceInputs lists external files (e.g. outline masks/cameras) read
+	// during evaluation so callers can pin all contract dependencies.
+	ReferenceInputs []ReferenceInput `json:"reference_inputs,omitempty"`
+	Totals          Totals           `json:"totals"`
+	Levels          []LevelReport    `json:"levels"`
 }
 
 func (r *Report) tally() {

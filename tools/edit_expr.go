@@ -162,7 +162,7 @@ func ApplyVec3Delta(src []byte, targetPath string, spanStart, spanEnd int, field
 
 	assetScale := detectAssetLengthScale(tree)
 	angleScale := detectAssetAngleDegScale(tree)
-	patchTuple := func(tup *lang.Node, sign float64) ([]byte, []EditOp, error, bool) {
+	patchTuple := func(tup *lang.Node, isAffineRHS bool, sign float64) ([]byte, []EditOp, error, bool) {
 		elems := tupleElements(tup)
 		if len(elems) != 3 {
 			return nil, nil, nil, false
@@ -175,13 +175,17 @@ func ApplyVec3Delta(src []byte, targetPath string, spanStart, spanEnd int, field
 			if math.Abs(delta) < 1e-7 {
 				continue
 			}
-			// When patching the RHS tuple of `expr - (a, b, c)`, subtract delta from RHS.
+			// When patching a standalone tuple `at = (x, y, z)`, oldVal/newVal
+			// are the element values directly. When patching the RHS offset of
+			// `expr + (a, b, c)` or `expr - (a, b, c)`, apply `sign * delta` to
+			// the existing offset term instead of overwriting with absolute coords.
 			effOld, effNew := oldVal[k], newVal[k]
-			if sign < 0 {
-				effOld, effNew = 0, -delta
+			if isAffineRHS {
+				signedDelta := sign * delta
+				effOld, effNew = 0, signedDelta
 				if curLit, ok := parseNumericLiteralSI(elems[k], unit, assetScale, angleScale); ok {
 					effOld = curLit
-					effNew = curLit - delta
+					effNew = curLit + signedDelta
 				}
 			}
 			p, op, changed := computeScalarDeltaPatch(elems[k], src, fmt.Sprintf("%s.%s.%s", targetPath, fieldName, axisNames[k]), ScalarDelta{
@@ -202,7 +206,7 @@ func ApplyVec3Delta(src []byte, targetPath string, spanStart, spanEnd int, field
 	}
 
 	if settingVal.Kind() == "tuple" {
-		if out, ops, err, ok := patchTuple(settingVal, 1.0); ok {
+		if out, ops, err, ok := patchTuple(settingVal, false, 1.0); ok {
 			return out, ops, err
 		}
 	}
@@ -216,7 +220,7 @@ func ApplyVec3Delta(src []byte, targetPath string, spanStart, spanEnd int, field
 			if opNode.Text() == "-" {
 				sgn = -1.0
 			}
-			if out, ops, err, ok := patchTuple(rightNode, sgn); ok {
+			if out, ops, err, ok := patchTuple(rightNode, true, sgn); ok {
 				return out, ops, err
 			}
 		}

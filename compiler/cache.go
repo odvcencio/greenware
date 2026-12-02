@@ -106,13 +106,14 @@ func (c *MeshCache) put(key string, m *mesh.Mesh, lodErr float64) {
 
 // nodeCacheable reports whether n and its entire descendant subtree are pure
 // deterministic geometry with no unverified external file dependencies (such as
-// `mesh` / import_glb, which must verify its pinned file bytes on every build)
-// and no lexically scoped loft `vertex` rules.
+// `mesh` / import_glb, which must verify its pinned file bytes on every build),
+// no `instance` references into the separate definitions table (whose definition
+// may change or contain an imported mesh), and no lexically scoped loft `vertex` rules.
 func nodeCacheable(n *resolve.Node) bool {
 	if n == nil {
 		return false
 	}
-	if n.Kind == "mesh" {
+	if n.Kind == "mesh" || n.Kind == "instance" {
 		return false
 	}
 	if n.Kind == "loft" {
@@ -136,44 +137,50 @@ func nodeCacheable(n *resolve.Node) bool {
 }
 
 // shapeCacheKey computes a deterministic SHA-256 cache key for a local-space
-// shape from compiler version, LOD maxErr, and its canonical resolved geometry
-// subtree (preserving descendant names and effective drop/keep LOD selection
-// without hashing unrelated source lines so unaffected shapes survive slider edits).
-func shapeCacheKey(n *resolve.Node, maxErr float64, drop, keep map[string]bool) (string, bool) {
+// shape from compiler version, LOD maxErr, effective ellipsoid length scale,
+// and its canonical resolved geometry subtree (preserving descendant names and
+// effective drop/keep LOD selection without hashing unrelated source lines so
+// unaffected shapes survive slider edits).
+func shapeCacheKey(n *resolve.Node, maxErr float64, lengthScale float64, drop, keep map[string]bool) (string, bool) {
 	if !nodeCacheable(n) {
 		return "", false
 	}
-	cn := canonicalNodeForCache(n, true, drop, keep)
+	cn := canonicalNodeForCache(n, true, lengthScale, drop, keep)
 	raw, err := json.Marshal(cn)
 	if err != nil {
 		return "", false
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "greenware.meshcache/2\n%s\nmaxerr:%016x\n", Generator, math.Float64bits(maxErr))
+	fmt.Fprintf(h, "greenware.meshcache/3\n%s\nmaxerr:%016x\n", Generator, math.Float64bits(maxErr))
 	h.Write(raw)
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 type cacheNode struct {
-	Kind     string          `json:"k"`
-	Name     string          `json:"n,omitempty"`
-	Dropped  bool            `json:"d,omitempty"`
-	Kept     bool            `json:"kp,omitempty"`
-	Fields   []resolve.Field `json:"f,omitempty"`
-	Rows     []resolve.Row   `json:"r,omitempty"`
-	Children []*cacheNode    `json:"c,omitempty"`
-	Copies   [][]*cacheNode  `json:"cp,omitempty"`
+	Kind           string          `json:"k"`
+	Name           string          `json:"n,omitempty"`
+	Dropped        bool            `json:"d,omitempty"`
+	Kept           bool            `json:"kp,omitempty"`
+	EllipsoidFloor uint64          `json:"ef,omitempty"`
+	Fields         []resolve.Field `json:"f,omitempty"`
+	Rows           []resolve.Row   `json:"r,omitempty"`
+	Children       []*cacheNode    `json:"c,omitempty"`
+	Copies         [][]*cacheNode  `json:"cp,omitempty"`
 }
 
 // canonicalNodeForCache captures every geometric field, row, descendant name,
-// and effective LOD drop/keep flag that can influence local-space geometry.
-func canonicalNodeForCache(n *resolve.Node, isRoot bool, drop, keep map[string]bool) *cacheNode {
+// effective ellipsoid end-ring floor, and LOD drop/keep flag that can influence
+// local-space geometry.
+func canonicalNodeForCache(n *resolve.Node, isRoot bool, lengthScale float64, drop, keep map[string]bool) *cacheNode {
 	if n == nil {
 		return nil
 	}
 	cp := &cacheNode{
 		Kind: n.Kind,
 		Rows: n.Rows,
+	}
+	if n.Kind == "ellipsoid" {
+		cp.EllipsoidFloor = math.Float64bits(float64(ellipsoidFloor * lengthScale))
 	}
 	if !isRoot {
 		cp.Name = n.Name
@@ -195,7 +202,7 @@ func canonicalNodeForCache(n *resolve.Node, isRoot bool, drop, keep map[string]b
 	if len(n.Children) > 0 {
 		cp.Children = make([]*cacheNode, len(n.Children))
 		for i, ch := range n.Children {
-			cp.Children[i] = canonicalNodeForCache(ch, false, drop, keep)
+			cp.Children[i] = canonicalNodeForCache(ch, false, lengthScale, drop, keep)
 		}
 	}
 	if len(n.Copies) > 0 {
@@ -203,7 +210,7 @@ func canonicalNodeForCache(n *resolve.Node, isRoot bool, drop, keep map[string]b
 		for i, cpy := range n.Copies {
 			cp.Copies[i] = make([]*cacheNode, len(cpy))
 			for j, ch := range cpy {
-				cp.Copies[i][j] = canonicalNodeForCache(ch, false, drop, keep)
+				cp.Copies[i][j] = canonicalNodeForCache(ch, false, lengthScale, drop, keep)
 			}
 		}
 	}

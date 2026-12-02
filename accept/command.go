@@ -362,6 +362,21 @@ func MakeProduct(file string, doc *gltf.Document, level int, declaredMaxError fl
 	return p
 }
 
+// MakeProductFromBytes decodes GLB bytes into an acceptance Product, ALWAYS
+// retaining decode failures in Product.Problem instead of dropping the product
+// from the evaluation matrix.
+func MakeProductFromBytes(file string, glb []byte, level int, declaredMaxError float64) Product {
+	doc, err := gltf.Decode(glb)
+	if err != nil {
+		return Product{
+			File:            file,
+			Problem:         fmt.Sprintf("decode glb %s: %v", file, err),
+			LODErrorUnknown: true,
+		}
+	}
+	return MakeProduct(file, doc, level, declaredMaxError)
+}
+
 // EvaluateGLBBytes evaluates an `.accept.gw` contract file directly against
 // in-memory GLB bytes without spawning subprocesses or writing temporary files.
 // Aggregates EVERY accept block's Levels and Totals into one Report.
@@ -387,7 +402,11 @@ func EvaluateGLBSet(acceptPath string, supplied Inputs, defaultOut string) (*Rep
 
 // EvaluateGLBSetWithText evaluates the exact contract bytes accText (located at
 // acceptPath for relative data/reference resolution) against supplied outputs.
+// Never passes an empty product set or an ambiguous unnamed standalone GLB.
 func EvaluateGLBSetWithText(acceptPath string, accText []byte, supplied Inputs, defaultOut string) (*Report, int, error) {
+	if len(supplied) == 0 {
+		return nil, ExitFail, fmt.Errorf("no decoded products supplied for acceptance evaluation of %s", acceptPath)
+	}
 	var proj *ast.Project
 	if p, perr := ast.OpenProject(acceptPath, ""); perr == nil {
 		proj = p
@@ -415,12 +434,19 @@ func EvaluateGLBSetWithText(acceptPath string, accText []byte, supplied Inputs, 
 	defer refRoot.Close()
 	refs := &outlineRefs{fs: refRoot.FS(), loaded: make(map[string]outlineInput)}
 
-	// Reject ambiguous unnamed standalone input whenever the contract declares
-	// multiple accept blocks or explicitly requests multiple outputs.
-	_, hasUnnamed := supplied[Key{"", 0}]
-	if hasUnnamed && len(supplied) == 1 && defaultOut == "" {
-		if len(accAST.Accepts) > 1 {
-			return nil, ExitUsage, fmt.Errorf("ambiguous unnamed standalone GLB for %s (%d accept blocks require named outputs)", acceptPath, len(accAST.Accepts))
+	// Reject ambiguous unnamed standalone input (at any LOD) whenever the
+	// contract declares multiple accept blocks or explicitly requests multiple outputs.
+	var unnamedKey *Key
+	for k := range supplied {
+		if k.Output == "" {
+			kk := k
+			unnamedKey = &kk
+			break
+		}
+	}
+	if unnamedKey != nil && defaultOut == "" {
+		if len(supplied) != 1 || len(accAST.Accepts) > 1 {
+			return nil, ExitUsage, fmt.Errorf("ambiguous unnamed standalone GLB for %s (%d accept blocks, %d inputs require named outputs)", acceptPath, len(accAST.Accepts), len(supplied))
 		}
 		reqNames := selectOutputs(accAST.Accepts[0], nil)
 		wantsAll := false
@@ -438,19 +464,31 @@ func EvaluateGLBSetWithText(acceptPath string, accText []byte, supplied Inputs, 
 	exit := ExitPass
 	for _, acc := range accAST.Accepts {
 		inputs := supplied
-		if p, ok := supplied[Key{"", 0}]; ok && len(supplied) == 1 && defaultOut == "" {
+		if unnamedKey != nil && len(supplied) == 1 && defaultOut == "" {
+			p := supplied[*unnamedKey]
 			name := "main"
 			if names := selectOutputs(acc, nil); len(names) > 0 {
 				name = names[0]
 			}
-			p.File = name + ".glb"
-			inputs = Inputs{Key{name, 0}: p}
+			if p.File == "" {
+				p.File = name + ".glb"
+			}
+			inputs = Inputs{Key{name, unnamedKey.LOD}: p}
 		}
 		rep, _ := runWithReferences(acc, inputs, data, refs)
+		if len(rep.Levels) == 0 {
+			rep.Levels = append(rep.Levels, LevelReport{
+				Block:   acc.Name.Name,
+				Problem: "acceptance block evaluated zero product levels",
+				Expects: []ExpectReport{},
+			})
+			rep.tally()
+		}
 		if combined == nil {
 			combined = rep
 		} else {
 			combined.Levels = append(combined.Levels, rep.Levels...)
+			combined.ReferenceInputs = mergeReferenceInputs(combined.ReferenceInputs, rep.ReferenceInputs)
 			combined.tally()
 		}
 		switch c := rep.ExitCode(); {
@@ -460,7 +498,33 @@ func EvaluateGLBSetWithText(acceptPath string, accText []byte, supplied Inputs, 
 			exit = ExitUnavailable
 		}
 	}
+	if combined == nil || len(combined.Levels) == 0 {
+		return combined, ExitFail, fmt.Errorf("acceptance evaluated zero product levels for %s", acceptPath)
+	}
 	return combined, exit, nil
+}
+
+func mergeReferenceInputs(a, b []ReferenceInput) []ReferenceInput {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]ReferenceInput, len(a)+len(b))
+	for _, x := range a {
+		seen[x.Path] = x
+	}
+	for _, x := range b {
+		seen[x.Path] = x
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]ReferenceInput, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, seen[k])
+	}
+	return out
 }
 
 // loadStandaloneInput decodes one GLB directly without a .gw source file.

@@ -678,10 +678,13 @@ func BooleanVolumetricMultiCancel(op BooleanOp, operands []*mesh.Mesh, res int, 
 	if err != nil {
 		return nil, err
 	}
-	rep := mesh.AnalyzeManufacturability(out)
-	if !rep.ValidSolid {
-		return nil, fmt.Errorf("build: volumetric boolean produced invalid solid (watertight=%v boundary=%d non_manifold=%d reversed=%d self_intersect=%d); increase resolution",
-			rep.Watertight, rep.BoundaryEdges, rep.NonManifoldEdges, rep.ReversedShells, rep.SelfIntersectingPairs)
+	rep, cancelled := mesh.AnalyzeManufacturabilityCancel(out, cancel)
+	if cancelled {
+		return nil, errors.New("build: volumetric boolean cancelled")
+	}
+	if !rep.ValidVolume {
+		return nil, fmt.Errorf("build: volumetric boolean produced invalid volume (watertight=%v boundary=%d non_manifold=%d reversed=%d self_intersect=%d inter_shell_intersect=%d); increase resolution",
+			rep.Watertight, rep.BoundaryEdges, rep.NonManifoldEdges, rep.ReversedShells, rep.SelfIntersectingPairs, rep.AssemblyIntersectingPairs)
 	}
 	return out, nil
 }

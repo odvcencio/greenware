@@ -84,8 +84,34 @@ func Extrude(p ExtrudeParams) (*mesh.Mesh, error) {
 	// e1 = (x1-x0, 0, z1-z0), e2 = (x2-x0, 0, z2-z0)
 	// cross(e1, e2).y = (z1-z0)*(x2-x0) - (x1-x0)*(z2-z0) = -((x1-x0)*(z2-z0) - (z1-z0)*(x2-x0)).
 	// So top cap facing +Y needs standard 2D signed area sum(x_i*z_{i+1} - x_{i+1}*z_i) < 0.
+	// Profile-relative area tolerance so sub-micrometre CAD profiles stay valid
+	// while truly degenerate collinear profiles still fail cleanly.
+	profileAreaEps := func(pts [][2]float64) float64 {
+		loX, hiX := pts[0][0], pts[0][0]
+		loZ, hiZ := pts[0][1], pts[0][1]
+		for _, pt := range pts[1:] {
+			if pt[0] < loX {
+				loX = pt[0]
+			}
+			if pt[0] > hiX {
+				hiX = pt[0]
+			}
+			if pt[1] < loZ {
+				loZ = pt[1]
+			}
+			if pt[1] > hiZ {
+				hiZ = pt[1]
+			}
+		}
+		dx, dz := hiX-loX, hiZ-loZ
+		diag2 := float64(dx*dx) + float64(dz*dz)
+		if !(diag2 > 0) {
+			return 1e-30
+		}
+		return float64(1e-12 * diag2)
+	}
 	area2 := signedArea2D(poly)
-	if math.Abs(area2) < 1e-12 {
+	if math.Abs(area2) <= profileAreaEps(poly) {
 		return nil, errors.New("build: extrude profile has zero area")
 	}
 	if area2 > 0 {
@@ -103,7 +129,7 @@ func Extrude(p ExtrudeParams) (*mesh.Mesh, error) {
 			return nil, fmt.Errorf("build: extrude hole %d has fewer than 3 distinct points", hi)
 		}
 		ha := signedArea2D(h)
-		if math.Abs(ha) < 1e-12 {
+		if math.Abs(ha) <= profileAreaEps(h) {
 			return nil, fmt.Errorf("build: extrude hole %d has zero area", hi)
 		}
 		if ha < 0 {

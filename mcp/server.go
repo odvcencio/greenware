@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"m31labs.dev/greenware/accept"
 	"m31labs.dev/greenware/ast"
@@ -84,6 +85,40 @@ type Server struct {
 	version string
 	tools   map[string]Tool
 	order   []string
+
+	propMu       sync.Mutex
+	proposals    map[string][]byte // candidate_source_sha -> exact candidate bytes
+	proposalKeys []string
+}
+
+func (s *Server) cacheProposal(sha string, data []byte) {
+	if sha == "" || len(data) == 0 {
+		return
+	}
+	s.propMu.Lock()
+	defer s.propMu.Unlock()
+	if s.proposals == nil {
+		s.proposals = map[string][]byte{}
+	}
+	if _, exists := s.proposals[sha]; !exists {
+		if len(s.proposalKeys) >= 64 {
+			evict := s.proposalKeys[0]
+			s.proposalKeys = s.proposalKeys[1:]
+			delete(s.proposals, evict)
+		}
+		s.proposalKeys = append(s.proposalKeys, sha)
+	}
+	s.proposals[sha] = append([]byte(nil), data...)
+}
+
+func (s *Server) lookupProposal(sha string) ([]byte, bool) {
+	s.propMu.Lock()
+	defer s.propMu.Unlock()
+	b, ok := s.proposals[strings.ToLower(strings.TrimSpace(sha))]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), b...), true
 }
 
 // NewServer constructs an MCP server preloaded with all Greenware tools.
@@ -233,6 +268,7 @@ func validateArgs(schema map[string]any, raw json.RawMessage) error {
 		}
 	}
 	props, _ := schema["properties"].(map[string]any)
+	allowExtra, _ := schema["additionalProperties"].(bool)
 	keys := make([]string, 0, len(obj))
 	for k := range obj {
 		keys = append(keys, k)
@@ -240,11 +276,14 @@ func validateArgs(schema map[string]any, raw json.RawMessage) error {
 	sort.Strings(keys)
 	for _, k := range keys {
 		v := obj[k]
-		if v == nil {
-			continue
-		}
 		ps, ok := props[k].(map[string]any)
 		if !ok {
+			if len(props) > 0 && !allowExtra {
+				return fmt.Errorf("unknown field %q", k)
+			}
+			continue
+		}
+		if v == nil {
 			continue
 		}
 		if err := validateValue(k, ps, v); err != nil {
@@ -295,6 +334,7 @@ func validateValue(path string, schema map[string]any, val any) error {
 			return fmt.Errorf("field %q must be an object", path)
 		}
 		if subProps, ok := schema["properties"].(map[string]any); ok {
+			subAllowExtra, _ := schema["additionalProperties"].(bool)
 			subKeys := make([]string, 0, len(m))
 			for k := range m {
 				subKeys = append(subKeys, k)
@@ -302,18 +342,127 @@ func validateValue(path string, schema map[string]any, val any) error {
 			sort.Strings(subKeys)
 			for _, k := range subKeys {
 				sv := m[k]
+				ps, known := subProps[k].(map[string]any)
+				if !known {
+					if len(subProps) > 0 && !subAllowExtra {
+						return fmt.Errorf("unknown field %q", path+"."+k)
+					}
+					continue
+				}
 				if sv == nil {
 					continue
 				}
-				if ps, ok := subProps[k].(map[string]any); ok {
-					if err := validateValue(path+"."+k, ps, sv); err != nil {
-						return err
-					}
+				if err := validateValue(path+"."+k, ps, sv); err != nil {
+					return err
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// OrderedEdit is one typed edit operation accepted by greenware_edit and Studio.
+type OrderedEdit struct {
+	Op      string `json:"op"`
+	Path    string `json:"path"`
+	Value   string `json:"value"`
+	Parent  string `json:"parent"`
+	Snippet string `json:"snippet"`
+	Alias   string `json:"alias"`
+}
+
+// ApplyOrderedEdits applies legacy imports/sets/inserts/deletes followed by
+// ordered typed edits cleanly to orig bytes, returning updated bytes and ops.
+func ApplyOrderedEdits(orig []byte, edits []OrderedEdit, legacySets, legacyInserts, legacyDeletes, legacyImports []string) ([]byte, []tools.EditOp, error) {
+	ordered := make([]OrderedEdit, 0, len(legacyImports)+len(legacySets)+len(legacyInserts)+len(legacyDeletes)+len(edits))
+	for _, s := range legacyImports {
+		ip, al, ok := strings.Cut(s, "=")
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid import %q: want path=alias", s)
+		}
+		ordered = append(ordered, OrderedEdit{Op: "import", Path: strings.TrimSpace(ip), Alias: strings.TrimSpace(al)})
+	}
+	for _, s := range legacySets {
+		lhs, rhs, ok := strings.Cut(s, "=")
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid set %q: want path=value", s)
+		}
+		ordered = append(ordered, OrderedEdit{Op: "set", Path: strings.TrimSpace(lhs), Value: strings.TrimSpace(rhs)})
+	}
+	for _, s := range legacyInserts {
+		parent, snip, ok := strings.Cut(s, "=")
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid insert %q: want parent=snippet", s)
+		}
+		ordered = append(ordered, OrderedEdit{Op: "insert", Parent: strings.TrimSpace(parent), Snippet: strings.TrimSpace(snip)})
+	}
+	for _, s := range legacyDeletes {
+		ordered = append(ordered, OrderedEdit{Op: "delete", Path: strings.TrimSpace(s)})
+	}
+	ordered = append(ordered, edits...)
+	if len(ordered) == 0 {
+		return nil, nil, fmt.Errorf("at least one edit operation is required")
+	}
+
+	updated := append([]byte(nil), orig...)
+	var applied []tools.EditOp
+	for idx, ed := range ordered {
+		switch strings.ToLower(strings.TrimSpace(ed.Op)) {
+		case "import":
+			if ed.Path == "" || ed.Alias == "" {
+				return nil, nil, fmt.Errorf("edits[%d]: import requires path and alias", idx)
+			}
+			next, added, eerr := tools.EnsureImport(updated, ed.Path, ed.Alias)
+			if eerr != nil {
+				return nil, nil, eerr
+			}
+			updated = next
+			if added {
+				applied = append(applied, tools.EditOp{Path: "import." + ed.Alias, Value: ed.Path, Action: "insert"})
+			}
+		case "set":
+			if ed.Path == "" || ed.Value == "" {
+				return nil, nil, fmt.Errorf("edits[%d]: set requires path and value", idx)
+			}
+			next, ops, eerr := tools.ApplyEditSpecs(updated, []tools.EditSpec{{Path: ed.Path, Value: ed.Value}})
+			if eerr != nil {
+				return nil, nil, eerr
+			}
+			updated = next
+			applied = append(applied, ops...)
+		case "insert":
+			if ed.Snippet == "" {
+				return nil, nil, fmt.Errorf("edits[%d]: insert requires snippet", idx)
+			}
+			var (
+				next []byte
+				eerr error
+			)
+			if strings.TrimSpace(ed.Parent) == "" || strings.TrimSpace(ed.Parent) == "root" {
+				next, eerr = tools.InsertTopLevel(updated, ed.Snippet)
+			} else {
+				next, eerr = tools.InsertBlock(updated, ed.Parent, ed.Snippet)
+			}
+			if eerr != nil {
+				return nil, nil, eerr
+			}
+			updated = next
+			applied = append(applied, tools.EditOp{Path: ed.Parent, Value: ed.Snippet, Action: "insert"})
+		case "delete":
+			if ed.Path == "" {
+				return nil, nil, fmt.Errorf("edits[%d]: delete requires path", idx)
+			}
+			next, eerr := tools.DeleteBlock(updated, ed.Path)
+			if eerr != nil {
+				return nil, nil, eerr
+			}
+			updated = next
+			applied = append(applied, tools.EditOp{Path: ed.Path, Action: "delete"})
+		default:
+			return nil, nil, fmt.Errorf("edits[%d]: unknown op %q (use set, insert, delete, import)", idx, ed.Op)
+		}
+	}
+	return updated, applied, nil
 }
 
 func textResult(v any, isErr bool) ToolResult {
@@ -635,25 +784,17 @@ func (s *Server) registerDefaults() {
 			},
 		},
 		Handler: func(_ context.Context, raw json.RawMessage) ToolResult {
-			type typedEdit struct {
-				Op      string `json:"op"`
-				Path    string `json:"path"`
-				Value   string `json:"value"`
-				Parent  string `json:"parent"`
-				Snippet string `json:"snippet"`
-				Alias   string `json:"alias"`
-			}
 			var in struct {
-				File          string      `json:"file"`
-				BaseSourceSHA string      `json:"base_source_sha"`
-				Project       string      `json:"project"`
-				Edits         []typedEdit `json:"edits"`
-				Sets          []string    `json:"sets"`
-				Inserts       []string    `json:"inserts"`
-				Deletes       []string    `json:"deletes"`
-				Imports       []string    `json:"imports"`
-				Write         bool        `json:"write"`
-				Force         bool        `json:"force"`
+				File          string        `json:"file"`
+				BaseSourceSHA string        `json:"base_source_sha"`
+				Project       string        `json:"project"`
+				Edits         []OrderedEdit `json:"edits"`
+				Sets          []string      `json:"sets"`
+				Inserts       []string      `json:"inserts"`
+				Deletes       []string      `json:"deletes"`
+				Imports       []string      `json:"imports"`
+				Write         bool          `json:"write"`
+				Force         bool          `json:"force"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return textResult(err.Error(), true)
@@ -678,91 +819,9 @@ func (s *Server) registerDefaults() {
 				}, true)
 			}
 
-			// Normalize legacy flags + ordered typed edits into one ordered list.
-			ordered := make([]typedEdit, 0, len(in.Imports)+len(in.Sets)+len(in.Inserts)+len(in.Deletes)+len(in.Edits))
-			for _, s := range in.Imports {
-				ip, al, ok := strings.Cut(s, "=")
-				if !ok {
-					return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("invalid import %q: want path=alias", s)}, true)
-				}
-				ordered = append(ordered, typedEdit{Op: "import", Path: strings.TrimSpace(ip), Alias: strings.TrimSpace(al)})
-			}
-			for _, s := range in.Sets {
-				lhs, rhs, ok := strings.Cut(s, "=")
-				if !ok {
-					return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("invalid set %q: want path=value", s)}, true)
-				}
-				ordered = append(ordered, typedEdit{Op: "set", Path: strings.TrimSpace(lhs), Value: strings.TrimSpace(rhs)})
-			}
-			for _, s := range in.Inserts {
-				parent, snip, ok := strings.Cut(s, "=")
-				if !ok {
-					return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("invalid insert %q: want parent=snippet", s)}, true)
-				}
-				ordered = append(ordered, typedEdit{Op: "insert", Parent: strings.TrimSpace(parent), Snippet: strings.TrimSpace(snip)})
-			}
-			for _, s := range in.Deletes {
-				ordered = append(ordered, typedEdit{Op: "delete", Path: strings.TrimSpace(s)})
-			}
-			ordered = append(ordered, in.Edits...)
-
-			updated := append([]byte(nil), orig...)
-			var applied []tools.EditOp
-			for idx, ed := range ordered {
-				switch strings.ToLower(strings.TrimSpace(ed.Op)) {
-				case "import":
-					if ed.Path == "" || ed.Alias == "" {
-						return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("edits[%d]: import requires path and alias", idx)}, true)
-					}
-					next, added, eerr := tools.EnsureImport(updated, ed.Path, ed.Alias)
-					if eerr != nil {
-						return textResult(map[string]any{"ok": false, "error": eerr.Error()}, true)
-					}
-					updated = next
-					if added {
-						applied = append(applied, tools.EditOp{Path: "import." + ed.Alias, Value: ed.Path, Action: "insert"})
-					}
-				case "set":
-					if ed.Path == "" || ed.Value == "" {
-						return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("edits[%d]: set requires path and value", idx)}, true)
-					}
-					next, ops, eerr := tools.ApplyEditSpecs(updated, []tools.EditSpec{{Path: ed.Path, Value: ed.Value}})
-					if eerr != nil {
-						return textResult(map[string]any{"ok": false, "error": eerr.Error()}, true)
-					}
-					updated = next
-					applied = append(applied, ops...)
-				case "insert":
-					if ed.Snippet == "" {
-						return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("edits[%d]: insert requires snippet", idx)}, true)
-					}
-					var (
-						next []byte
-						eerr error
-					)
-					if strings.TrimSpace(ed.Parent) == "" || strings.TrimSpace(ed.Parent) == "root" {
-						next, eerr = tools.InsertTopLevel(updated, ed.Snippet)
-					} else {
-						next, eerr = tools.InsertBlock(updated, ed.Parent, ed.Snippet)
-					}
-					if eerr != nil {
-						return textResult(map[string]any{"ok": false, "error": eerr.Error()}, true)
-					}
-					updated = next
-					applied = append(applied, tools.EditOp{Path: ed.Parent, Value: ed.Snippet, Action: "insert"})
-				case "delete":
-					if ed.Path == "" {
-						return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("edits[%d]: delete requires path", idx)}, true)
-					}
-					next, eerr := tools.DeleteBlock(updated, ed.Path)
-					if eerr != nil {
-						return textResult(map[string]any{"ok": false, "error": eerr.Error()}, true)
-					}
-					updated = next
-					applied = append(applied, tools.EditOp{Path: ed.Path, Action: "delete"})
-				default:
-					return textResult(map[string]any{"ok": false, "error": fmt.Sprintf("edits[%d]: unknown op %q (use set, insert, delete, import)", idx, ed.Op)}, true)
-				}
+			updated, applied, err := ApplyOrderedEdits(orig, in.Edits, in.Sets, in.Inserts, in.Deletes, in.Imports)
+			if err != nil {
+				return textResult(map[string]any{"ok": false, "error": err.Error()}, true)
 			}
 
 			// Validate edited source before writing.
@@ -1037,6 +1096,145 @@ func (s *Server) registerDefaults() {
 				return textResult(stdout.String(), code != 0)
 			}
 			return textResult(stderr.String(), true)
+		},
+	})
+
+	s.Register(Tool{
+		Name:        "greenware_repair_propose",
+		Description: "Deterministically search authorized bounded parameters for the smallest surgical .gw edit that satisfies a failing CAD witness expectation across every (output, LOD) cell without regressing any passing expectation. Strictly read-only.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"file", "accept_file"},
+			"properties": map[string]any{
+				"file":                  map[string]any{"type": "string", "description": "Path to .gw source file"},
+				"accept_file":           map[string]any{"type": "string", "description": "Path to .accept.gw contract file"},
+				"project":               map[string]any{"type": "string", "description": "Optional project root"},
+				"target_expectation_id": map[string]any{"type": "string", "description": "Optional exact accept ExpectReport.ID; defaults to first failing CAD witness"},
+				"max_candidates":        map[string]any{"type": "integer", "description": "Maximum candidate evaluations (default 64, cap 256)"},
+				"params": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"name":         map[string]any{"type": "string"},
+							"min":          map[string]any{"type": "number"},
+							"max":          map[string]any{"type": "number"},
+							"step":         map[string]any{"type": "number"},
+							"unit":         map[string]any{"type": "string"},
+							"prior_values": map[string]any{"type": "array", "items": map[string]any{"type": "number"}},
+						},
+					},
+				},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) ToolResult {
+			var in struct {
+				File                string                  `json:"file"`
+				AcceptFile          string                  `json:"accept_file"`
+				Project             string                  `json:"project"`
+				TargetExpectationID string                  `json:"target_expectation_id"`
+				MaxCandidates       int                     `json:"max_candidates"`
+				Params              []tools.RepairParamSpec `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return textResult(err.Error(), true)
+			}
+			prop, err := tools.ProposeParametricRepair(tools.RepairRequest{
+				SourcePath:          in.File,
+				AcceptPath:          in.AcceptFile,
+				ProjectDir:          in.Project,
+				TargetExpectationID: in.TargetExpectationID,
+				Params:              in.Params,
+				MaxCandidates:       in.MaxCandidates,
+				Context:             ctx,
+			})
+			if err != nil {
+				return textResult(map[string]any{"ok": false, "error": err.Error(), "proposal": prop}, true)
+			}
+			if prop != nil && prop.Status == "found" && len(prop.CandidateSource) > 0 {
+				s.cacheProposal(prop.CandidateSourceSHA, prop.CandidateSource)
+			}
+			isErr := prop == nil || prop.Status == "refused"
+			return textResult(prop, isErr)
+		},
+	})
+
+	s.Register(Tool{
+		Name:        "greenware_repair_apply",
+		Description: "Atomically apply a previously previewed witness-guided repair proposal after verifying base_source_sha, accept_sha, dependency_digest, and candidate_source_sha have not drifted.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"file", "accept_file", "base_source_sha", "accept_sha", "dependency_digest", "candidate_source_sha"},
+			"properties": map[string]any{
+				"file":                 map[string]any{"type": "string"},
+				"accept_file":          map[string]any{"type": "string"},
+				"project":              map[string]any{"type": "string"},
+				"base_source_sha":      map[string]any{"type": "string"},
+				"accept_sha":           map[string]any{"type": "string"},
+				"dependency_digest":    map[string]any{"type": "string"},
+				"candidate_source_sha": map[string]any{"type": "string"},
+				"candidate_source":     map[string]any{"type": "string", "description": "Optional exact candidate source text (looked up from preview cache if omitted)"},
+			},
+		},
+		Handler: func(_ context.Context, raw json.RawMessage) ToolResult {
+			var in struct {
+				File               string `json:"file"`
+				AcceptFile         string `json:"accept_file"`
+				Project            string `json:"project"`
+				BaseSourceSHA      string `json:"base_source_sha"`
+				AcceptSHA          string `json:"accept_sha"`
+				DependencyDigest   string `json:"dependency_digest"`
+				CandidateSourceSHA string `json:"candidate_source_sha"`
+				CandidateSource    string `json:"candidate_source"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return textResult(err.Error(), true)
+			}
+			var candBytes []byte
+			if in.CandidateSource != "" {
+				candBytes = []byte(in.CandidateSource)
+			} else if cached, ok := s.lookupProposal(in.CandidateSourceSHA); ok {
+				candBytes = cached
+			} else {
+				return textResult(map[string]any{
+					"ok":    false,
+					"error": "candidate_source_sha not found in server preview cache; re-run greenware_repair_propose or pass candidate_source",
+				}, true)
+			}
+			if actualCandSHA := tools.SHA256Hex(candBytes); !strings.EqualFold(actualCandSHA, strings.TrimSpace(in.CandidateSourceSHA)) {
+				return textResult(map[string]any{
+					"ok":           false,
+					"code":         "GW-CONFLICT",
+					"error":        "candidate_source bytes do not match candidate_source_sha",
+					"expected_sha": in.CandidateSourceSHA,
+					"actual_sha":   actualCandSHA,
+				}, true)
+			}
+			writtenPath, err := tools.VerifyAndApplyRepairFile(
+				in.File, in.AcceptFile, in.Project,
+				in.BaseSourceSHA, in.AcceptSHA, in.DependencyDigest,
+				candBytes,
+			)
+			if err != nil {
+				if ce, isConf := tools.IsConflict(err); isConf {
+					return textResult(map[string]any{
+						"ok":           false,
+						"code":         "GW-CONFLICT",
+						"error":        ce.Error(),
+						"expected_sha": ce.ExpectedSHA,
+						"actual_sha":   ce.ActualSHA,
+					}, true)
+				}
+				return textResult(map[string]any{"ok": false, "error": err.Error()}, true)
+			}
+			return textResult(map[string]any{
+				"schema":               tools.RepairSchemaV1,
+				"ok":                   true,
+				"written":              true,
+				"file":                 writtenPath,
+				"base_source_sha":      in.BaseSourceSHA,
+				"candidate_source_sha": in.CandidateSourceSHA,
+			}, false)
 		},
 	})
 }

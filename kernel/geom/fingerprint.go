@@ -33,6 +33,7 @@ type FingerprintSummary struct {
 	VolumeM3      float64                 `json:"volume_m3"`
 	Triangles     int                     `json:"triangles"`
 	Watertight    bool                    `json:"watertight"`
+	ValidVolume   bool                    `json:"valid_volume"`
 	Sockets       int                     `json:"sockets"`
 }
 
@@ -53,10 +54,11 @@ type FingerprintSummary struct {
 // arm64 produce bit-identical float32 vectors.
 func Fingerprint(tris []Tri, socketCount int, watertight bool) FingerprintSummary {
 	out := FingerprintSummary{
-		Schema:     FingerprintSchemaV2,
-		Triangles:  len(tris),
-		Sockets:    socketCount,
-		Watertight: watertight,
+		Schema:      FingerprintSchemaV2,
+		Triangles:   len(tris),
+		Sockets:     socketCount,
+		Watertight:  watertight,
+		ValidVolume: watertight,
 	}
 	if len(tris) == 0 {
 		return out
@@ -217,22 +219,28 @@ func Fingerprint(tris []Tri, socketCount int, watertight bool) FingerprintSummar
 		}
 	}
 
-	// Sort triangles by strictly rotation-, scale-, and permutation-invariant keys so
-	// stratified interior sampling is invariant to input triangle order.
+	// Sort triangles by strictly transitive, quantized rotation- and scale-invariant
+	// keys so stratified sampling is invariant to input permutation across tie groups.
 	invCR := 1.0 / charRadius
 	invAreaKey := 1.0 / totalArea
-	sort.SliceStable(elems, func(i, j int) bool {
+	quantKey := func(v float64) int64 {
+		return int64(math.RoundToEven(float64(v * 1e6)))
+	}
+	sort.Slice(elems, func(i, j int) bool {
 		a, b := elems[i], elems[j]
-		if math.Abs(float64((a.keyDist-b.keyDist)*invCR)) > 1e-7 {
-			return a.keyDist < b.keyDist
+		if qa, qb := quantKey(float64(a.keyDist*invCR)), quantKey(float64(b.keyDist*invCR)); qa != qb {
+			return qa < qb
 		}
-		if math.Abs(float64((a.area-b.area)*invAreaKey)) > 1e-7 {
-			return a.area < b.area
+		if qa, qb := quantKey(float64(a.area*invAreaKey)), quantKey(float64(b.area*invAreaKey)); qa != qb {
+			return qa < qb
 		}
-		if math.Abs(a.keyRad-b.keyRad) > 1e-7 {
-			return a.keyRad < b.keyRad
+		if qa, qb := quantKey(a.keyRad), quantKey(b.keyRad); qa != qb {
+			return qa < qb
 		}
-		return a.keyPeri < b.keyPeri
+		if qa, qb := quantKey(float64(a.keyPeri*invCR)), quantKey(float64(b.keyPeri*invCR)); qa != qb {
+			return qa < qb
+		}
+		return a.keyDist < b.keyDist
 	})
 
 	// Build deterministic area-weighted interior surface samples (up to 96 points).
@@ -438,7 +446,26 @@ func vecLen3(v Vec) float64 {
 // eigenvectors of a 3x3 real symmetric matrix using deterministic Jacobi
 // rotations (no FMA fusion, bit-identical across amd64 and arm64).
 func symEigen3x3(a [3][3]float64) ([3]float64, [3][3]float64) {
+	// Normalize by max absolute entry so nanometre-scale covariances (L^2 ~ 1e-18)
+	// diagonalize cleanly instead of hitting an absolute off-diagonal cutoff.
+	scale := 0.0
+	for r := 0; r < 3; r++ {
+		for col := 0; col < 3; col++ {
+			if v := math.Abs(a[r][col]); v > scale {
+				scale = v
+			}
+		}
+	}
 	v := [3][3]float64{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
+	if !(scale > 0) || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return [3]float64{}, v
+	}
+	invScale := 1.0 / scale
+	for r := 0; r < 3; r++ {
+		for col := 0; col < 3; col++ {
+			a[r][col] = float64(a[r][col] * invScale)
+		}
+	}
 	for sweep := 0; sweep < 24; sweep++ {
 		// Find largest off-diagonal element deterministically.
 		p, q := 0, 1
@@ -496,6 +523,7 @@ func symEigen3x3(a [3][3]float64) ([3]float64, [3][3]float64) {
 		if eigs[i] < 0 {
 			eigs[i] = 0
 		}
+		eigs[i] = float64(eigs[i] * scale)
 	}
 	for i := 0; i < 3; i++ {
 		for j := i + 1; j < 3; j++ {
@@ -509,7 +537,9 @@ func symEigen3x3(a [3][3]float64) ([3]float64, [3][3]float64) {
 }
 
 // FingerprintMesh computes Fingerprint directly from a kernel mesh after
-// bounds-checking every triangle corner and position index safely.
+// bounds-checking every triangle corner and position index safely. Volume and
+// compactness are exposed ONLY for meshes satisfying ValidVolume (closed,
+// outward-oriented, zero self-intersections, zero inter-shell overlaps).
 func FingerprintMesh(m *mesh.Mesh, socketCount int) FingerprintSummary {
 	if m == nil {
 		return FingerprintSummary{Schema: FingerprintSchemaV2}
@@ -528,5 +558,8 @@ func FingerprintMesh(m *mesh.Mesh, socketCount int) FingerprintSummary {
 		tris = append(tris, Tri{m.Positions[pa], m.Positions[pb], m.Positions[pc]})
 	}
 	rep := mesh.AnalyzeManufacturability(m)
-	return Fingerprint(tris, socketCount, rep.Watertight)
+	fp := Fingerprint(tris, socketCount, rep.ValidVolume)
+	fp.Watertight = rep.Watertight
+	fp.ValidVolume = rep.ValidVolume
+	return fp
 }

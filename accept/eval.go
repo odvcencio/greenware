@@ -66,6 +66,8 @@ type evaluator struct {
 	// rd is the rig of the file, prepared on first use.
 	rd          *rigDoc
 	outlineRefs *outlineRefs
+	// witness holds the typed 3D witness from the most recent CAD call in this expect.
+	witness *Witness
 }
 
 func (ev *evaluator) record(name, text string, num *float64) {
@@ -116,13 +118,24 @@ func (ev *evaluator) recordBool(name string, b bool) {
 func (ev *evaluator) condition(e ast.Expr) (bool, *evalErr) {
 	e = unparen(e)
 	if b, ok := e.(*ast.Binary); ok && isCompare(b.Op) {
+		ev.witness = nil
 		l, err := ev.eval(b.L)
 		if err != nil {
 			return false, err
 		}
+		leftWitness := ev.witness
+		ev.witness = nil
 		r, err := ev.eval(b.R)
 		if err != nil {
 			return false, err
+		}
+		rightWitness := ev.witness
+		if leftWitness != nil {
+			ev.witness = leftWitness
+			attachWitnessThreshold(ev.witness, b.Op, r)
+		} else if rightWitness != nil {
+			ev.witness = rightWitness
+			attachWitnessThreshold(ev.witness, flipCompareOp(b.Op), l)
 		}
 		ev.note(b.L, l)
 		ev.note(b.R, r)
@@ -174,6 +187,38 @@ func isCompare(op string) bool {
 		return true
 	}
 	return false
+}
+
+func flipCompareOp(op string) string {
+	switch op {
+	case "<":
+		return ">"
+	case "<=":
+		return ">="
+	case ">":
+		return "<"
+	case ">=":
+		return "<="
+	default:
+		return op
+	}
+}
+
+func attachWitnessThreshold(w *Witness, op string, other val) {
+	if w == nil || other.u.Kind != units.KNumber {
+		return
+	}
+	th := other.u.Num
+	w.Op = op
+	w.Threshold = &th
+	switch op {
+	case ">=", ">":
+		m := w.Measured - th
+		w.Margin = &m
+	case "<=", "<":
+		m := th - w.Measured
+		w.Margin = &m
+	}
 }
 
 func unparen(e ast.Expr) ast.Expr {

@@ -137,47 +137,53 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 		}
 		pA, pB, dist := kgeom.TriClosestPair(gA[res.A], gB[res.B])
 
-		// Containment check: classify EVERY connected component of A against B
-		// and EVERY connected component of B against A so a wholly enclosed
-		// sub-component can never be missed by a single-vertex probe, and derive
-		// the signed clearance and witness points from the same component pair!
+		// Containment check: ONLY classify point-inside against a validated
+		// closed solid (`ValidSolid`), so open sheets can never manufacture a
+		// false negative clearance! Derive signed clearance and witness points
+		// from the same component pair.
 		contained := false
 		signedClearance := dist
 		if dist > 0 {
+			repA := mesh.AnalyzeManufacturability(trisToMesh(trisA))
+			repB := mesh.AnalyzeManufacturability(trisToMesh(trisB))
 			compsA := splitGeomComponents(gA)
 			compsB := splitGeomComponents(gB)
 			bestPen := math.Inf(1)
 			var penPA, penPB mesh.Vec3
-			for _, comp := range compsA {
-				if len(comp) == 0 {
-					continue
-				}
-				if bvhB.PointInside(comp[0][0]) {
-					cbvh := kgeom.NewBVH(comp)
-					cr := kgeom.MinDistance(cbvh, bvhB, math.Inf(1))
-					if cr.Found {
-						qa, qb, d := kgeom.TriClosestPair(comp[cr.A], gB[cr.B])
-						if !contained || d < bestPen {
-							contained = true
-							bestPen = d
-							penPA, penPB = qa, qb
+			if repB.ValidSolid {
+				for _, comp := range compsA {
+					if len(comp) == 0 {
+						continue
+					}
+					if bvhB.PointInside(comp[0][0]) {
+						cbvh := kgeom.NewBVH(comp)
+						cr := kgeom.MinDistance(cbvh, bvhB, math.Inf(1))
+						if cr.Found {
+							qa, qb, d := kgeom.TriClosestPair(comp[cr.A], gB[cr.B])
+							if !contained || d < bestPen {
+								contained = true
+								bestPen = d
+								penPA, penPB = qa, qb
+							}
 						}
 					}
 				}
 			}
-			for _, comp := range compsB {
-				if len(comp) == 0 {
-					continue
-				}
-				if bvhA.PointInside(comp[0][0]) {
-					cbvh := kgeom.NewBVH(comp)
-					cr := kgeom.MinDistance(bvhA, cbvh, math.Inf(1))
-					if cr.Found {
-						qa, qb, d := kgeom.TriClosestPair(gA[cr.A], comp[cr.B])
-						if !contained || d < bestPen {
-							contained = true
-							bestPen = d
-							penPA, penPB = qa, qb
+			if repA.ValidSolid {
+				for _, comp := range compsB {
+					if len(comp) == 0 {
+						continue
+					}
+					if bvhA.PointInside(comp[0][0]) {
+						cbvh := kgeom.NewBVH(comp)
+						cr := kgeom.MinDistance(bvhA, cbvh, math.Inf(1))
+						if cr.Found {
+							qa, qb, d := kgeom.TriClosestPair(gA[cr.A], comp[cr.B])
+							if !contained || d < bestPen {
+								contained = true
+								bestPen = d
+								penPA, penPB = qa, qb
+							}
 						}
 					}
 				}
@@ -189,6 +195,19 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 		}
 		interferes := dist <= 1e-7 || contained
 
+		ptA := [3]float64(pA)
+		ptB := [3]float64(pB)
+		ev.witness = &Witness{
+			Kind:         c.Func,
+			PartA:        ha.name,
+			PartB:        hb.name,
+			PointA:       &ptA,
+			PointB:       &ptB,
+			Measured:     signedClearance,
+			Units:        "m",
+			Valid:        true,
+			Conservative: true,
+		}
 		name := exprString(c)
 		if c.Func == "clearance" {
 			ev.recordLen(name, signedClearance)
@@ -222,9 +241,9 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 		}
 		mWall := trisToMesh(tris)
 		wallRep := mesh.AnalyzeManufacturability(mWall)
-		if !wallRep.ValidSolid {
-			return val{}, true, refuse("min_wall_thickness(%s): requires a valid closed solid (watertight=%v boundary=%d reversed=%d self_intersect=%d)",
-				what, wallRep.Watertight, wallRep.BoundaryEdges, wallRep.ReversedShells, wallRep.SelfIntersectingPairs)
+		if !wallRep.ValidVolume {
+			return val{}, true, refuse("min_wall_thickness(%s): requires a valid closed non-overlapping solid (watertight=%v boundary=%d reversed=%d self_intersect=%d inter_shell_intersect=%d)",
+				what, wallRep.Watertight, wallRep.BoundaryEdges, wallRep.ReversedShells, wallRep.SelfIntersectingPairs, wallRep.AssemblyIntersectingPairs)
 		}
 		wLo, wHi, _ := boundsOf(tris)
 		wSpan := mesh.Sub(wHi, wLo)
@@ -292,11 +311,25 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 		if hitCount == 0 || math.IsInf(minT, 1) {
 			return val{}, true, refuse("min_wall_thickness(%s): no opposing wall hits found (mesh may be open or inverted)", what)
 		}
+		pEntry := [3]float64(entryPt)
+		pExit := [3]float64(exitPt)
+		ev.witness = &Witness{
+			Kind:         "min_wall_thickness",
+			PartA:        what,
+			PointA:       &pEntry,
+			PointB:       &pExit,
+			Measured:     minT,
+			Units:        "m",
+			Valid:        true,
+			Sampled:      true,
+			Conservative: false,
+		}
 		name := exprString(c)
 		ev.recordLen(name, minT)
 		ev.record(name+" witness_entry", fmtPoint(entryPt), nil)
 		ev.record(name+" witness_exit", fmtPoint(exitPt), nil)
 		ev.recordLen(name+" uncertainty", uncertainty)
+		ev.recordBool(name+" sampled_estimate", true)
 		return uval(units.Len(minT)), true, nil
 
 	case "overhang_area":
@@ -360,9 +393,19 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 				}
 			}
 		}
+		wOver := &Witness{
+			Kind:         "overhang_area",
+			PartA:        what,
+			Measured:     totalArea,
+			Units:        "m^2",
+			Valid:        true,
+			Conservative: true,
+		}
 		name := exprString(c)
 		ev.record(name, fmt.Sprintf("%.6f m^2", totalArea), &totalArea)
 		if hasOverhang {
+			pWorst := [3]float64(worstPt)
+			wOver.PointA = &pWorst
 			clamped := -worstNy
 			if clamped > 1 {
 				clamped = 1
@@ -371,6 +414,7 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 			ev.record(name+" steepest_overhang", fmt.Sprintf("%.2f deg", deg), &deg)
 			ev.record(name+" worst_witness", fmtPoint(worstPt), nil)
 		}
+		ev.witness = wOver
 		return uval(units.Num(totalArea)), true, nil
 
 	case "socket_aligned":
@@ -404,18 +448,27 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 
 		wA := ev.sc.nodes[sa.idx].world
 		wB := ev.sc.nodes[sb.idx].world
-		// World basis columns: col 1 = +Y (up), col 2 = +Z (forward). Refuse singular bases!
-		rawUpA := mesh.Vec3{wA.m[0][1], wA.m[1][1], wA.m[2][1]}
-		rawFwdA := mesh.Vec3{wA.m[0][2], wA.m[1][2], wA.m[2][2]}
-		rawUpB := mesh.Vec3{wB.m[0][1], wB.m[1][1], wB.m[2][1]}
-		rawFwdB := mesh.Vec3{wB.m[0][2], wB.m[1][2], wB.m[2][2]}
-		if mesh.Len(rawUpA) <= 1e-12 || mesh.Len(rawFwdA) <= 1e-12 || mesh.Len(rawUpB) <= 1e-12 || mesh.Len(rawFwdB) <= 1e-12 {
+		// Validate the FULL 3x3 world basis of both sockets via scale-relative
+		// determinant so collapsed X or collinear Y/Z are always refused!
+		basisValid := func(m [3][3]float64) bool {
+			c0 := mesh.Vec3{m[0][0], m[1][0], m[2][0]}
+			c1 := mesh.Vec3{m[0][1], m[1][1], m[2][1]}
+			c2 := mesh.Vec3{m[0][2], m[1][2], m[2][2]}
+			l0, l1, l2 := mesh.Len(c0), mesh.Len(c1), mesh.Len(c2)
+			if !(l0 > 1e-12) || !(l1 > 1e-12) || !(l2 > 1e-12) {
+				return false
+			}
+			detM := mesh.Dot(c0, mesh.Cross(c1, c2))
+			scale := float64(float64(l0*l1) * l2)
+			return math.Abs(detM) > float64(1e-9*scale)
+		}
+		if !basisValid(wA.m) || !basisValid(wB.m) {
 			return val{}, true, refuse("socket_aligned(%s, %s): singular socket basis transform", sa.name, sb.name)
 		}
-		upA := mesh.Normalize(rawUpA)
-		fwdA := mesh.Normalize(rawFwdA)
-		upB := mesh.Normalize(rawUpB)
-		fwdB := mesh.Normalize(rawFwdB)
+		upA := mesh.Normalize(mesh.Vec3{wA.m[0][1], wA.m[1][1], wA.m[2][1]})
+		fwdA := mesh.Normalize(mesh.Vec3{wA.m[0][2], wA.m[1][2], wA.m[2][2]})
+		upB := mesh.Normalize(mesh.Vec3{wB.m[0][1], wB.m[1][1], wB.m[2][1]})
+		fwdB := mesh.Normalize(mesh.Vec3{wB.m[0][2], wB.m[1][2], wB.m[2][2]})
 		if opposite {
 			fwdB = mesh.Scale(fwdB, -1)
 		}
@@ -427,6 +480,28 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 		name := exprString(c)
 		axisDeg := float64(axisErr * (180.0 / math.Pi))
 		twistDeg := float64(twistErr * (180.0 / math.Pi))
+		maxErrDeg := axisDeg
+		if twistDeg > maxErrDeg {
+			maxErrDeg = twistDeg
+		}
+		maxDegThresh := float64(maxRad * (180.0 / math.Pi))
+		marginDeg := maxDegThresh - maxErrDeg
+		pSA := [3]float64(wA.t)
+		pSB := [3]float64(wB.t)
+		ev.witness = &Witness{
+			Kind:         "socket_aligned",
+			PartA:        sa.name,
+			PartB:        sb.name,
+			PointA:       &pSA,
+			PointB:       &pSB,
+			Measured:     maxErrDeg,
+			Threshold:    &maxDegThresh,
+			Op:           "<=",
+			Margin:       &marginDeg,
+			Units:        "deg",
+			Valid:        true,
+			Conservative: true,
+		}
 		ev.recordBool(name, aligned)
 		ev.record(name+" axis_error", fmt.Sprintf("%.3f deg", axisDeg), &axisDeg)
 		ev.record(name+" twist_error", fmt.Sprintf("%.3f deg", twistDeg), &twistDeg)
@@ -447,9 +522,9 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 		}
 		m := trisToMesh(tris)
 		rep := mesh.AnalyzeManufacturability(m)
-		if !rep.ValidSolid {
-			return val{}, true, refuse("com_margin(%s): requires a valid closed solid (watertight=%v boundary=%d reversed=%d self_intersect=%d)",
-				what, rep.Watertight, rep.BoundaryEdges, rep.ReversedShells, rep.SelfIntersectingPairs)
+		if !rep.ValidVolume {
+			return val{}, true, refuse("com_margin(%s): requires a valid closed non-overlapping volume (watertight=%v boundary=%d reversed=%d self_intersect=%d inter_shell_intersect=%d)",
+				what, rep.Watertight, rep.BoundaryEdges, rep.ReversedShells, rep.SelfIntersectingPairs, rep.AssemblyIntersectingPairs)
 		}
 		// Exact signed-tetrahedra volume-weighted center of mass.
 		var totalVol float64
@@ -496,6 +571,18 @@ func (ev *evaluator) cadCall(c *ast.Call) (val, bool, *evalErr) {
 			return val{}, true, refuse("com_margin(%s): floor support footprint has fewer than 3 non-collinear points (%d)", what, len(hull))
 		}
 		margin := signedMarginInConvexHull2D([2]float64{com[0], com[2]}, hull)
+		pCom := [3]float64(com)
+		pFloor := [3]float64{com[0], plateY, com[2]}
+		ev.witness = &Witness{
+			Kind:         "com_margin",
+			PartA:        what,
+			PointA:       &pCom,
+			PointB:       &pFloor,
+			Measured:     margin,
+			Units:        "m",
+			Valid:        true,
+			Conservative: true,
+		}
 		name := exprString(c)
 		ev.recordLen(name, margin)
 		ev.record(name+" com", fmtPoint(com), nil)

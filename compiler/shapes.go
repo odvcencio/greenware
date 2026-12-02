@@ -65,7 +65,7 @@ func (e *elab) shape(n *resolve.Node, c wctx) {
 	var cacheKey string
 	canCache := false
 	if e.cache != nil {
-		cacheKey, canCache = shapeCacheKey(n, e.maxErr, e.drop, e.keep)
+		cacheKey, canCache = shapeCacheKey(n, e.maxErr, e.lengthScale(), e.drop, e.keep)
 	}
 	if canCache {
 		if cachedM, cachedErr, hit := e.cache.get(cacheKey); hit {

@@ -110,7 +110,6 @@ func ExtractGLBScene(doc *gltf.Document, opts SceneExtractOptions) (*ExtractedSc
 			}
 			wp := mesh.Add(w.M.MulVec(rawP), w.T)
 			res.Mesh.Positions = append(res.Mesh.Positions, wp)
-			updateBounds(wp)
 
 			var nrm mesh.Vec3
 			if hasSourceNormals {
@@ -156,10 +155,13 @@ func ExtractGLBScene(doc *gltf.Document, opts SceneExtractOptions) (*ExtractedSc
 				corBase + int32(c),
 			})
 			res.Mesh.Shell = append(res.Mesh.Shell, shellID)
+			pa := res.Mesh.Positions[posBase+int32(a)]
+			pb := res.Mesh.Positions[posBase+int32(b)]
+			pc := res.Mesh.Positions[posBase+int32(c)]
+			updateBounds(pa)
+			updateBounds(pb)
+			updateBounds(pc)
 			if !hasSourceNormals {
-				pa := res.Mesh.Positions[posBase+int32(a)]
-				pb := res.Mesh.Positions[posBase+int32(b)]
-				pc := res.Mesh.Positions[posBase+int32(c)]
 				fn := mesh.Cross(mesh.Sub(pb, pa), mesh.Sub(pc, pa))
 				accNormals[a] = mesh.Add(accNormals[a], fn)
 				accNormals[b] = mesh.Add(accNormals[b], fn)

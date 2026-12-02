@@ -35,6 +35,7 @@ type ManufacturabilityReport struct {
 	EdgeClosed                 bool    `json:"edge_closed"`
 	Watertight                 bool    `json:"watertight"`
 	ValidSolid                 bool    `json:"valid_solid"`
+	ValidVolume                bool    `json:"valid_volume"`
 	SurfaceAreaM2              float64 `json:"surface_area_m2"`
 	SignedVolumeM3             float64 `json:"signed_volume_m3"`
 }
@@ -118,8 +119,15 @@ type vertTriUse struct {
 // topological connected-shell orientation (catching inverted shells), and
 // within-shell vs inter-shell triangle intersections.
 func AnalyzeManufacturability(m *Mesh) ManufacturabilityReport {
+	rep, _ := AnalyzeManufacturabilityCancel(m, nil)
+	return rep
+}
+
+// AnalyzeManufacturabilityCancel behaves like AnalyzeManufacturability while
+// checking cancel periodically during the O(N log N) sweep-and-prune pass.
+func AnalyzeManufacturabilityCancel(m *Mesh, cancel func() bool) (ManufacturabilityReport, bool) {
 	if m == nil {
-		return ManufacturabilityReport{WeldToleranceM: DefaultWeldToleranceM}
+		return ManufacturabilityReport{WeldToleranceM: DefaultWeldToleranceM}, false
 	}
 	const weldEps = DefaultWeldToleranceM
 	const areaEps = 1e-12
@@ -200,7 +208,7 @@ func AnalyzeManufacturability(m *Mesh) ManufacturabilityReport {
 	}
 
 	if len(validTris) == 0 {
-		return rep
+		return rep, false
 	}
 
 	// 1. Deterministic sorted directed-edge run-length counting + DSU shell grouping.
@@ -351,6 +359,9 @@ func AnalyzeManufacturability(m *Mesh) ManufacturabilityReport {
 	})
 	const maxReportedIntersections = 256
 	for ii := 0; ii < len(order); ii++ {
+		if cancel != nil && (ii&63) == 0 && cancel() {
+			return ManufacturabilityReport{WeldToleranceM: DefaultWeldToleranceM}, true
+		}
 		i := order[ii]
 		ti := &validTris[i]
 		for jj := ii + 1; jj < len(order); jj++ {
@@ -405,7 +416,8 @@ func AnalyzeManufacturability(m *Mesh) ManufacturabilityReport {
 		rep.SignedVolumeM3 > 0
 
 	rep.ValidSolid = rep.Watertight && rep.SelfIntersectingPairs == 0
-	return rep
+	rep.ValidVolume = rep.ValidSolid && rep.AssemblyIntersectingPairs == 0
+	return rep, false
 }
 
 // vertexLinkConnected reports whether all triangles incident to a shared vertex

@@ -21,6 +21,7 @@
 package accept
 
 import (
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -88,7 +89,7 @@ func runWithReferences(acc *ast.Accept, inputs Inputs, data *Data, refs *outline
 	for _, out := range outputs {
 		for _, lod := range selectLods(acc, inputs, out) {
 			prod, ok := inputs[Key{out, lod}]
-			lr := LevelReport{Output: out, LOD: lod, File: prod.File, Expects: []ExpectReport{}}
+			lr := LevelReport{Block: acc.Name.Name, Output: out, LOD: lod, File: prod.File, Expects: []ExpectReport{}}
 			if ok && prod.Doc != nil {
 				if !prod.LODErrorUnknown {
 					lr.LODError = jsonNum(prod.LODError)
@@ -113,6 +114,24 @@ func runWithReferences(acc *ast.Accept, inputs Inputs, data *Data, refs *outline
 			rep.Levels = append(rep.Levels, lr)
 		}
 	}
+	if refs != nil && len(refs.loaded) > 0 {
+		names := make([]string, 0, len(refs.loaded))
+		for k := range refs.loaded {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, nm := range names {
+			in := refs.loaded[nm]
+			ri := ReferenceInput{Path: nm}
+			if in.err != nil {
+				ri.Error = in.err.Error()
+			} else {
+				ri.MaskSHA256 = hex.EncodeToString(in.maskSHA[:])
+				ri.ViewSHA256 = hex.EncodeToString(in.viewSHA[:])
+			}
+			rep.ReferenceInputs = append(rep.ReferenceInputs, ri)
+		}
+	}
 	rep.tally()
 	return rep, ds
 }
@@ -122,16 +141,19 @@ func walkItems(items []ast.AcceptItem, ev *evaluator, lr *LevelReport, ds *[]dia
 		switch x := it.(type) {
 		case *ast.Expect:
 			er := runExpect(x, ev)
+			er.ID = ExpectationKey(lr.Block, lr.Output, lr.LOD, er.Span)
 			lr.Expects = append(lr.Expects, er)
 			if d, ok := expectDiag(lr, er); ok {
 				*ds = append(*ds, d)
 			}
 		case *ast.AcceptWhen:
 			ev.measures = nil
+			ev.witness = nil
 			v, err := ev.eval(x.Cond)
 			switch {
 			case err != nil:
-				er := ExpectReport{Span: spanOf(x.Span), Message: "when " + exprString(x.Cond), Verdict: Refused, Detail: err.msg, Measures: []Measure{}}
+				sp := spanOf(x.Span)
+				er := ExpectReport{ID: ExpectationKey(lr.Block, lr.Output, lr.LOD, sp), Span: sp, Message: "when " + exprString(x.Cond), Verdict: Refused, Detail: err.msg, Measures: []Measure{}}
 				if err.unavailable {
 					er.Verdict = Unavailable
 				}
@@ -140,7 +162,8 @@ func walkItems(items []ast.AcceptItem, ev *evaluator, lr *LevelReport, ds *[]dia
 					*ds = append(*ds, d)
 				}
 			case v.u.Kind != units.KSwitch:
-				er := ExpectReport{Span: spanOf(x.Span), Message: "when " + exprString(x.Cond), Verdict: Refused,
+				sp := spanOf(x.Span)
+				er := ExpectReport{ID: ExpectationKey(lr.Block, lr.Output, lr.LOD, sp), Span: sp, Message: "when " + exprString(x.Cond), Verdict: Refused,
 					Detail: "the `when` condition is a " + describe(v) + ", not a switch", Measures: []Measure{}}
 				lr.Expects = append(lr.Expects, er)
 				if d, ok := expectDiag(lr, er); ok {
@@ -159,6 +182,7 @@ func spanOf(s diag.Span) Span { return Span{s.Start, s.End} }
 
 func runExpect(x *ast.Expect, ev *evaluator) ExpectReport {
 	ev.measures = nil
+	ev.witness = nil
 	ev.dataUsed = false
 	er := ExpectReport{Span: spanOf(x.Span), Measures: []Measure{}}
 	switch m := x.Message.(type) {
@@ -180,6 +204,9 @@ func runExpect(x *ast.Expect, ev *evaluator) ExpectReport {
 	}
 	if len(ev.measures) > 0 {
 		er.Measures = ev.measures
+	}
+	if ev.witness != nil {
+		er.Witness = ev.witness
 	}
 	return er
 }

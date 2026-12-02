@@ -218,3 +218,51 @@ expect (overhang_area(45deg, bracket) > 0.002, "suspended shelf registers downwa
 		t.Fatalf("expected overhang test pass, got %+v", repOv.Totals)
 	}
 }
+
+func TestPass3EmptyProductSetRefusedAndTypedWitnesses(t *testing.T) {
+	// EvaluateGLBSetWithText MUST NEVER pass an empty product set (even with outputs = all).
+	dir := t.TempDir()
+	accPath := filepath.Join(dir, "empty.accept.gw")
+	accText := []byte(`greenware 1
+accept empty_check {
+  outputs = all
+  expect (bounds().min.y >= 0m, "floor")
+}
+`)
+	_, code, err := accept.EvaluateGLBSetWithText(accPath, accText, accept.Inputs{}, "")
+	if err == nil || code == accept.ExitPass {
+		t.Fatalf("expected EvaluateGLBSetWithText to fail on empty product set, got code=%d err=%v", code, err)
+	}
+
+	// Verify typed Witness metadata + stable Expectation IDs on clearance checks!
+	src := `asset wpair { root = root length = m }
+material steel = pbr { base = #8899aa roughness = 0.4 metallic = 0.7 }
+part root {
+  material = steel
+  part a {
+    export = on
+    box { size = (0.04m, 0.04m, 0.04m) at = (-0.02m, 0.02m, 0m) }
+  }
+  part b {
+    export = on
+    box { size = (0.04m, 0.04m, 0.04m) at = (0.025m, 0.02m, 0m) }
+  }
+}
+output main { file = "wpair.glb" }
+`
+	glb := compileGW(t, src)
+	rep := evalAccept(t, `expect (clearance(a, b) >= 3mm, "clearance >= 3mm")`, glb)
+	if rep.Totals.Pass != 1 || len(rep.Levels) != 1 || len(rep.Levels[0].Expects) != 1 {
+		t.Fatalf("expected 1 passing expect, got %+v", rep.Totals)
+	}
+	ex := rep.Levels[0].Expects[0]
+	if ex.ID == "" || ex.Witness == nil || !ex.Witness.Valid || ex.Witness.Kind != "clearance" {
+		t.Fatalf("expected populated stable ID and typed clearance Witness, got id=%q witness=%+v", ex.ID, ex.Witness)
+	}
+	if ex.Witness.PointA == nil || ex.Witness.PointB == nil || ex.Witness.Threshold == nil || ex.Witness.Margin == nil {
+		t.Fatalf("expected PointA, PointB, Threshold, Margin on Witness, got %+v", ex.Witness)
+	}
+	if rep.Levels[0].Block != "cad" {
+		t.Fatalf("expected LevelReport.Block = cad, got %q", rep.Levels[0].Block)
+	}
+}

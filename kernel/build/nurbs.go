@@ -297,6 +297,7 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 		return nil, err
 	}
 	pts := make([]NURBSPoint, len(p.Points))
+	maxW := 0.0
 	for i, cp := range p.Points {
 		w := cp.Weight
 		if w == 0 {
@@ -305,7 +306,18 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 		if !(w > 0) || math.IsNaN(w) || math.IsInf(w, 0) {
 			return nil, errors.New("build: NURBS control point weights must be finite and positive")
 		}
+		if w > maxW {
+			maxW = w
+		}
 		pts[i] = NURBSPoint{Pos: cp.Pos, Weight: w}
+	}
+	// Scaling all homogeneous NURBS weights by a common positive constant leaves
+	// the rational surface mathematically identical; normalizing by maxW prevents
+	// small positive weights (e.g. 1e-31) from underflowing the denominator check.
+	if maxW > 0 && maxW != 1 {
+		for i := range pts {
+			pts[i].Weight = pts[i].Weight / maxW
+		}
 	}
 	segU := p.SegU
 	if segU <= 0 {
@@ -457,6 +469,9 @@ func NURBSSurface(p NURBSSurfaceParams) (*mesh.Mesh, error) {
 			m.Corners[i] = mesh.Corner{Pos: int32(i), Normal: gridNrm[i], UV: gridUV[i]}
 		}
 		for j := 0; j < segV; j++ {
+			if p.Cancel != nil && (j&15) == 0 && p.Cancel() {
+				return nil, errors.New("build: NURBS evaluation cancelled")
+			}
 			for i := 0; i < segU; i++ {
 				a := int32(j*cols + i)
 				b := int32(j*cols + i + 1)

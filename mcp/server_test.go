@@ -242,4 +242,101 @@ output main {
 	if rtr.IsError || len(rtr.Content) < 2 || rtr.Content[1].Type != "image" {
 		t.Fatalf("expected valid crease+ssaa PNG from greenware_render, got: %+v", rtr)
 	}
+
+	// 5. Pass 3 High: case-mismatched / unknown field `{"File": ...}` MUST be rejected with -32602!
+	caseArgs, _ := json.Marshal(map[string]any{
+		"name":      "greenware_check",
+		"arguments": map[string]any{"File": gwPath},
+	})
+	caseResp, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`7`), Method: "tools/call", Params: caseArgs,
+	})
+	if caseResp.Error == nil || caseResp.Error.Code != -32602 {
+		t.Fatalf("expected JSON-RPC -32602 for unknown/case-mismatched key File, got: %+v", caseResp)
+	}
+
+	// 6. Feature #1 core MCP: greenware_repair_propose -> greenware_repair_apply!
+	repGW := filepath.Join(dir, "repair_clamp.gw")
+	repAcc := filepath.Join(dir, "repair_clamp.accept.gw")
+	_ = os.WriteFile(repGW, []byte(`greenware 1
+asset mcp_clamp { root = root length = m }
+param gap : length = 0.001m in 0.000m..0.010m
+material m = pbr { base = #8899aa roughness = 0.4 metallic = 0.7 }
+part root {
+  material = m
+  part a {
+    export = on
+    box { size = (0.04m, 0.04m, 0.04m) at = (-0.02m, 0.02m, 0m) }
+  }
+  part b {
+    export = on
+    box { size = (0.04m, 0.04m, 0.04m) at = (0.02m + gap, 0.02m, 0m) }
+  }
+}
+output main { file = "c.glb" }
+`), 0o644)
+	_ = os.WriteFile(repAcc, []byte(`greenware 1
+accept mcp_clamp_fit {
+  expect (clearance(a, b) >= 3mm, "clearance >= 3mm")
+}
+`), 0o644)
+
+	propArgs, _ := json.Marshal(map[string]any{
+		"name": "greenware_repair_propose",
+		"arguments": map[string]any{
+			"file":        repGW,
+			"accept_file": repAcc,
+			"params":      []map[string]any{{"name": "gap", "step": 0.001}},
+		},
+	})
+	propResp, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`8`), Method: "tools/call", Params: propArgs,
+	})
+	if propResp.Error != nil {
+		t.Fatalf("greenware_repair_propose error: %+v", propResp.Error)
+	}
+	var propTR ToolResult
+	bProp, _ := json.Marshal(propResp.Result)
+	_ = json.Unmarshal(bProp, &propTR)
+	if propTR.IsError {
+		t.Fatalf("greenware_repair_propose returned error: %s", propTR.Content[0].Text)
+	}
+	var propObj struct {
+		Status             string `json:"status"`
+		BaseSourceSHA      string `json:"base_source_sha"`
+		AcceptSHA          string `json:"accept_sha"`
+		DependencyDigest   string `json:"dependency_digest"`
+		CandidateSourceSHA string `json:"candidate_source_sha"`
+	}
+	if err := json.Unmarshal([]byte(propTR.Content[0].Text), &propObj); err != nil || propObj.Status != "found" {
+		t.Fatalf("expected status=found proposal, got %s", propTR.Content[0].Text)
+	}
+
+	applyArgs, _ := json.Marshal(map[string]any{
+		"name": "greenware_repair_apply",
+		"arguments": map[string]any{
+			"file":                 repGW,
+			"accept_file":          repAcc,
+			"base_source_sha":      propObj.BaseSourceSHA,
+			"accept_sha":           propObj.AcceptSHA,
+			"dependency_digest":    propObj.DependencyDigest,
+			"candidate_source_sha": propObj.CandidateSourceSHA,
+		},
+	})
+	applyResp, _ := srv.Dispatch(context.Background(), Request{
+		JSONRPC: "2.0", ID: json.RawMessage(`9`), Method: "tools/call", Params: applyArgs,
+	})
+	if applyResp.Error != nil {
+		t.Fatalf("greenware_repair_apply error: %+v", applyResp.Error)
+	}
+	var applyTR ToolResult
+	bApply, _ := json.Marshal(applyResp.Result)
+	_ = json.Unmarshal(bApply, &applyTR)
+	if applyTR.IsError {
+		t.Fatalf("greenware_repair_apply tool error: %s", applyTR.Content[0].Text)
+	}
+	updatedDisk, _ := os.ReadFile(repGW)
+	if !strings.Contains(string(updatedDisk), "0.003m") {
+		t.Fatalf("expected repaired gap 0.003m on disk, got:\n%s", string(updatedDisk))
+	}
 }
