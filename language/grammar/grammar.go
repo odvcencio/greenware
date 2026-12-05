@@ -30,9 +30,9 @@ var (
 	precRight = grammargen.PrecRight
 )
 
-// commaList is a comma-separated list of one or more items.
+// commaList is a nonempty comma-separated list with an optional final comma.
 func commaList(item *grammargen.Rule) *grammargen.Rule {
-	return seq(item, repeat(seq(str(","), item)))
+	return seq(grammargen.CommaSep1(item), optional(str(",")))
 }
 
 // Greenware returns the grammar for Greenware edition 1 documents. Rule order fixes

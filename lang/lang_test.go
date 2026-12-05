@@ -703,3 +703,12 @@ func TestParserSizeAndSpeed(t *testing.T) {
 		t.Errorf("parsing goalpost.gw took %v, want under 2s (includes loading the table)", elapsed)
 	}
 }
+
+func TestDelimitedArgumentsAcceptTrailingCommas(t *testing.T) {
+	for _, source := range []string{
+		"let heading = sin(\n 360deg,\n)\n",
+		"table directions = vector { north(\n 0, 1,\n) }\n",
+	} {
+		mustParse(t, source)
+	}
+}
