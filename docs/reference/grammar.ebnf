@@ -39,18 +39,19 @@ asset_decl ::= "asset" , identifier , body ;
 meta_decl ::= "meta" , body ;
 param_decl ::= "param" , identifier , ":" , param_type , "=" , _expression , [ "in" , range ] ,
                [ "runtime" ] , [ body ] ;
-param_type ::= identifier , [ "(" , identifier , { "," , identifier } , ")" ] ;
+param_type ::= identifier , [ "(" , identifier , { "," , identifier } , [ "," ] , ")" ] ;
 let_decl ::= "let" , identifier , "=" , _expression ;
 table_decl ::= "table" , identifier , "=" , identifier , body ;
 material_decl ::= "material" , identifier , "=" , source_value ;
 texture_decl ::= "texture" , identifier , "=" , source_value ;
 mesh_decl ::= "mesh" , identifier , "=" , source_value ;
 source_value ::= identifier , body ;
-painter_decl ::= "painter" , identifier , "(" , [ typed_param , { "," , typed_param } ] , ")" , body ;
+painter_decl ::= "painter" , identifier , "(" , [ typed_param , { "," , typed_param } , [ "," ] ] ,
+                 ")" , body ;
 typed_param ::= identifier , ":" , param_type , [ "=" , _expression ] ;
 part_decl ::= "part" , _declared_name , body ;
-template_decl ::= "template" , identifier , "(" , [ typed_param , { "," , typed_param } ] , ")" ,
-                  body ;
+template_decl ::= "template" , identifier , "(" , [ typed_param , { "," , typed_param } , [ "," ] ] ,
+                  ")" , body ;
 plug_decl ::= "plug" , identifier , body ;
 mount_decl ::= "mount" , identifier , body ;
 skeleton_decl ::= "skeleton" , [ identifier ] , body ;
@@ -69,7 +70,7 @@ body ::= "{" , { _item } , "}" ;
 _item ::= setting | row | sample_row | block | when_block | let_decl | part_decl | waiver ;
 setting ::= _name , "=" , _value ;
 _value ::= _expression | range | source_value ;
-row ::= _name , "(" , argument , { "," , argument } , ")" ;
+row ::= _name , "(" , argument , { "," , argument } , [ "," ] , ")" ;
 sample_row ::= "sample" , identifier , "in" , range , "by" , _expression , "->" , row ;
 block ::= identifier , [ _declared_name ] , body ;
 _declared_name ::= identifier | name_pair ;
@@ -86,7 +87,7 @@ binary_expr ::= _expression , "||" , _expression | _expression , "&&" , _express
                 _expression ;
 unary_expr ::= "-" , _expression | "+" , _expression | "!" , _expression ;
 if_expr ::= "if" , _expression , "then" , _expression , "else" , _expression ;
-call_expr ::= _name , "(" , [ argument , { "," , argument } ] , ")" ;
+call_expr ::= _name , "(" , [ argument , { "," , argument } , [ "," ] ] , ")" ;
 index_expr ::= _expression , "[" , _expression , "]" ;
 member_expr ::= _expression , "." , identifier ;
 argument ::= [ identifier , "=" ] , (_expression | range) ;
